@@ -53,6 +53,8 @@ TRAIN = {
             "dependencies": [],
         },
         {"id": "conda:kvikio", "artifact_family": "conda", "dependencies": ["source:kvikio", "conda:rapids-logger"]},
+        # A Maven unit building against its repository's own conda package, like maven:cuvs-java.
+        {"id": "maven:kvikio-java", "artifact_family": "maven", "dependencies": ["source:kvikio", "conda:kvikio"]},
     ],
     "source_revisions": {"rapids-logger": LOGGER_SHA, "kvikio": KVIKIO_SHA, "ci-imgs": IMAGES_SHA},
     "github_repositories": {
@@ -180,14 +182,14 @@ def key_for(tmp_path, job, row, references, s3):
     return reuse_plan._row_key(job, row, TRAIN, build, records, IMAGES, workspace)
 
 
-def index_row(root, tmp_path, job, row, *, references=(), run="400", attempt="1", complete=True):
+def index_row(root, tmp_path, job, row, *, references=(), run="400", attempt="1", complete=True, kind="conda_cpp"):
     """An earlier run on another train that built the row, indexed it under its key, and (optionally) completed."""
     s3 = S3("candidate-store")
     key, key_record = key_for(tmp_path, job, row, list(references), s3)
     repository = job["repository"].rsplit("/", 1)[-1]
     platform = {"amd64": "linux-64", "arm64": "linux-aarch64"}[row["ARCH"]]
-    artifact = f"{repository}_conda_cpp_{row['ARCH']}"
-    digest = hashlib.sha256(f"{repository}/{row['ARCH']}/{run}.{attempt}".encode()).hexdigest()
+    artifact = f"{repository}_{kind}_{row['ARCH']}"
+    digest = hashlib.sha256(f"{repository}/{kind}/{row['ARCH']}/{run}.{attempt}".encode()).hexdigest()
     artifact_key = f"artifacts/{repository}/{digest}"
     package_path = f"{platform}/{repository}-26.12.00-h0.conda"
     payload_sha = put(root, f"{artifact_key}/{package_path}", f"{artifact} bytes".encode())
@@ -331,6 +333,41 @@ def test_an_upstream_miss_builds_that_row_and_every_job_consuming_its_job(store,
     assert kvikio == ["builds: no earlier build of this row"] * 2  # noqa: S101
 
 
+KVIKIO_JAVA_JOB = {
+    "id": "kvikio--java-build",
+    "repository": "rapidsai/kvikio",
+    "project": "kvikio",
+    "unit": "maven:kvikio-java",
+    "family": "maven",
+    "entrypoint": "maven-build-release",
+    "identity": {"script": "ci/build_java.sh", "repo": "rapidsai/kvikio", "candidate-unit-id": "maven:kvikio-java"},
+    "needs": ["kvikio--cpp-build"],
+    "matrix": {"include": rows("amd64")},
+}
+
+
+def test_maven_rows_are_keyed_on_their_conda_upstream_and_reused_like_package_rows(store, tmp_path):
+    loggers = [index_row(store, tmp_path, LOGGER_JOB, row) for row in LOGGER_JOB["matrix"]["include"]]
+    kvikio = [
+        index_row(store, tmp_path, KVIKIO_JOB, row, references=loggers) for row in KVIKIO_JOB["matrix"]["include"]
+    ]
+    # The Maven unit's closure holds conda:rapids-logger as well; only the amd64 packages reach the amd64 row.
+    amd64 = [reference for reference in loggers + kvikio if reference["source_artifact"].endswith("_amd64")]
+    index_row(store, tmp_path, KVIKIO_JAVA_JOB, KVIKIO_JAVA_JOB["matrix"]["include"][0], references=amd64, kind="java")
+    manifest = {"schema_version": 1, "jobs": [KVIKIO_JOB, LOGGER_JOB, KVIKIO_JAVA_JOB]}
+    matrices, reused, outcomes, _ = run_plan(tmp_path, manifest)
+    assert matrices == {}  # noqa: S101
+    assert reused == ["rapids-logger--conda-cpp-build", "kvikio--cpp-build", "kvikio--java-build"]  # noqa: S101
+    assert [outcome for job, _, outcome in outcomes if job == "kvikio--java-build"] == ["reused from run 400.1"]  # noqa: S101
+
+
+def test_a_maven_row_builds_when_its_conda_upstream_builds(store, tmp_path):
+    earlier_run(store, tmp_path, skip_logger_arch="amd64")
+    manifest = {"schema_version": 1, "jobs": [KVIKIO_JOB, LOGGER_JOB, KVIKIO_JAVA_JOB]}
+    matrices, _, _, _ = run_plan(tmp_path, manifest)
+    assert matrices["kvikio--java-build"] == {"include": rows("amd64")}  # noqa: S101
+
+
 def test_a_run_without_a_completion_record_is_not_reused(store, tmp_path):
     earlier_run(store, tmp_path, complete=False)
     matrices, reused, _, _ = run_plan(tmp_path)
@@ -386,7 +423,10 @@ def test_a_train_that_does_not_match_its_digest_stops_the_plan(store, tmp_path):
             ],
             "cycle",
         ),
-        ([{**LOGGER_JOB, "family": "docs", "unit": "docs:rapids-logger"}], "conda, wheel and CI image rows only"),
+        (
+            [{**LOGGER_JOB, "family": "docs", "unit": "docs:rapids-logger"}],
+            "conda, wheel, Maven and CI image rows only",
+        ),
         ([{**LOGGER_JOB, "identity": {}}], "non-empty object"),
         ([{**LOGGER_JOB, "matrix": {"include": [{"ARCH": "amd64"}]}}], "every row needs"),
     ],

@@ -57,6 +57,14 @@ def select_upstream(
                 continue
             if family == "conda" and package.get("platform") not in {"noarch", conda_platform}:
                 continue
+            # A Maven row builds against its Conda upstreams for its own architecture only (cuvs-java: libcuvs), so
+            # another architecture's packages must not reach its channel or its reuse key.
+            if (
+                family == "maven"
+                and package.get("ecosystem") != "maven"
+                and package.get("platform") not in {"noarch", conda_platform}
+            ):
+                continue
             if (
                 family in {"maven", "docs", "container"}
                 and package.get("ecosystem") == "maven"

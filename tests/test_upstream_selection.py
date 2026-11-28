@@ -85,6 +85,7 @@ TRAIN = {
         {"id": "wheel:kvikio", "artifact_family": "wheel", "dependencies": ["wheel:logger"]},
         {"id": "conda:cudf", "artifact_family": "conda", "dependencies": ["conda:kvikio"]},
         {"id": "docs:cudf", "artifact_family": "docs", "dependencies": ["conda:cudf", "maven:jni"]},
+        {"id": "maven:logger-java", "artifact_family": "maven", "dependencies": ["conda:logger", "maven:jni"]},
     ]
 }
 
@@ -269,6 +270,24 @@ def test_selection_keeps_only_the_rows_platform_cuda_and_wheel_tags():
     assert sorted(item["path"] for item in wheels) == [  # noqa: S101
         "logger-1.0-py3-none-manylinux_2_28_aarch64.whl",
         "logger_data-1.0-py3-none-any.whl",
+    ]
+
+
+def test_a_maven_row_takes_only_its_own_architectures_conda_upstreams():
+    # setup.sh's jq kept every platform here: an amd64 cuvs-java row then keyed on arm64 libcuvs as well.
+    chosen = selection.select_upstream(
+        TRAIN,
+        RECORDS,
+        target_unit="maven:logger-java",
+        family="maven",
+        arch="arm64",
+        cuda_major="13",
+        python_version="3.12",
+    )
+    assert sorted(item["path"] for item in chosen) == [  # noqa: S101
+        "jni-arm64-cuda13.tar.gz",
+        "linux-aarch64/logger-1.0-h0.conda",
+        "noarch/logger-data-1.0-0.conda",
     ]
 
 

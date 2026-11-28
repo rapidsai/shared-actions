@@ -87,8 +87,8 @@ def _validate_manifest(manifest: Any) -> list[dict[str, Any]]:
             raise PlanError(f"{job_id}: unsafe repository name")
         if not isinstance(job.get("project"), str) or not SAFE.fullmatch(job["project"]):
             raise PlanError(f"{job_id}: invalid project")
-        if job.get("family") not in {"conda", "wheel", "container"}:
-            raise PlanError(f"{job_id}: the reuse plan decides conda, wheel and CI image rows only")
+        if job.get("family") not in {"conda", "wheel", "maven", "container"}:
+            raise PlanError(f"{job_id}: the reuse plan decides conda, wheel, Maven and CI image rows only")
         if not isinstance(job.get("unit"), str) or not job["unit"].startswith(job["family"] + ":"):
             raise PlanError(f"{job_id}: unit must belong to its family")
         if not isinstance(job.get("entrypoint"), str) or _ENTRYPOINT.fullmatch(job["entrypoint"]) is None:

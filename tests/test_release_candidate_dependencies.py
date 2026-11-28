@@ -1467,3 +1467,18 @@ def test_setup_gives_the_downloader_and_upload_one_same_run_input_record():
     assert ': >"${same_run_inputs}"' in setup  # noqa: S101
     assert "printf 'same_run_inputs=%q\\n' \"${same_run_inputs}\"" in setup  # noqa: S101
     assert "printf 'RELEASE_CANDIDATE_SAME_RUN_INPUTS=%s\\n' \"${same_run_inputs}\"" in setup  # noqa: S101
+
+
+def test_candidate_setup_gives_uv_the_wheelhouse_and_constraints():
+    # uv reads neither PIP_FIND_LINKS nor PIP_CONSTRAINT, so cudf's uv-built candidate wheels resolved nightly
+    # libucxx-cu12 instead of the train's wheel (release run 46184996552).
+    setup = _SETUP.read_text()
+
+    expected_contracts = (
+        "printf 'UV_CONSTRAINT=%s\\n' \"${wheel_constraint}\"",
+        "printf 'UV_FIND_LINKS=%s\\n' \"${wheelhouse}${UV_FIND_LINKS:+,${UV_FIND_LINKS}}\"",
+        "candidate wheelhouse path must not contain a comma or whitespace",
+    )
+    missing = [contract for contract in expected_contracts if contract not in setup]
+    if missing:
+        pytest.fail(f"candidate uv inputs are incomplete: {missing}")

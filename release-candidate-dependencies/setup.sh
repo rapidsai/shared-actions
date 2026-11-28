@@ -108,6 +108,11 @@ wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
 workspace="${RUNNER_TEMP}/release-candidate-dependencies"
 channel="${workspace}/conda-channel"
 wheelhouse="${workspace}/wheelhouse"
+# PIP_FIND_LINKS separates locations with whitespace and UV_FIND_LINKS with commas.
+if [[ "${wheelhouse}" =~ [,[:space:]] ]]; then
+  echo "candidate wheelhouse path must not contain a comma or whitespace: ${wheelhouse}" >&2
+  exit 1
+fi
 tools="${workspace}/tools"
 manifests="${workspace}/catalog-manifests"
 mkdir -p "${wheelhouse}" "${tools}" "${manifests}"
@@ -865,10 +870,13 @@ fi
       printf 'RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG=%s\n' "${variant_config}"
     fi
   fi
+  # uv reads neither PIP_CONSTRAINT nor PIP_FIND_LINKS; without these it resolves RAPIDS wheels from its indexes.
   if [[ -n "${wheel_constraint}" ]]; then
     printf 'PIP_CONSTRAINT=%s\n' "${wheel_constraint}"
+    printf 'UV_CONSTRAINT=%s\n' "${wheel_constraint}"
   fi
   printf 'PIP_FIND_LINKS=%s\n' "${wheelhouse}${PIP_FIND_LINKS:+ ${PIP_FIND_LINKS}}"
+  printf 'UV_FIND_LINKS=%s\n' "${wheelhouse}${UV_FIND_LINKS:+,${UV_FIND_LINKS}}"
   printf 'RELEASE_CANDIDATE_SAME_RUN_INPUTS=%s\n' "${same_run_inputs}"
   if [[ -n "${row_reuse_key}" ]]; then
     printf 'RELEASE_CANDIDATE_ROW_REUSE_KEY=%s\n' "${row_reuse_key}"

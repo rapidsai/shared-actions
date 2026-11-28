@@ -17,7 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "release-candidate-dependencies"))
 
-import train_references  # noqa: E402
+import train_references
 
 TRAIN_SHA = "a" * 64
 RUN = "500"
@@ -57,7 +57,9 @@ def test_a_row_reads_only_the_repositories_of_its_familys_dependency_closure():
 def test_a_train_that_does_not_name_a_units_repository_keeps_every_repository():
     train = {"release_units": [*TRAIN["release_units"][:-1], {"id": "conda:extra", "artifact_family": "conda"}]}
     train["release_units"] = [
-        {**entry, "dependencies": [*entry["dependencies"], "conda:extra"]} if entry["id"] == "conda:rapidsmpf" else entry
+        {**entry, "dependencies": [*entry["dependencies"], "conda:extra"]}
+        if entry["id"] == "conda:rapidsmpf"
+        else entry
         for entry in train["release_units"]
     ]
     assert train_references.needed_repositories(train, "conda:rapidsmpf", "conda") is None  # noqa: S101
@@ -75,7 +77,9 @@ def reference(root, repository, artifact, *, run=RUN, attempt="1", digest=None, 
         "source_run_attempt": attempt,
         "build_input_digest": digest,
         "artifact_key": f"artifacts/{repository}/{digest}",
-        "bundle_key": f"train-state/{TRAIN_SHA}/{repository}/{run}.{attempt}/{digest}/release-catalog-entries.{artifact}.json",
+        "bundle_key": (
+            f"train-state/{TRAIN_SHA}/{repository}/{run}.{attempt}/{digest}/release-catalog-entries.{artifact}.json"
+        ),
         **fields,
     }
     path = root / repository / f"{run}.{attempt}" / digest / f"bundle-reference.{artifact}.json"
@@ -150,7 +154,10 @@ def test_catalogs_are_fetched_only_for_kept_references_in_setups_order(tmp_path,
     records = train_references.catalog_records(references, kept, fetch=fetch, environment=environment)
     assert sorted(fetched) == sorted(document["bundle_key"] for document in documents)  # noqa: S101
     # Sorted as setup's glob listed them: by directory, kvikio before rmm.
-    assert [record["artifact_key"] for record in records] == ["artifacts/kvikio/" + "e" * 64, "artifacts/rmm/" + "d" * 64]  # noqa: S101
+    assert [record["artifact_key"] for record in records] == [  # noqa: S101
+        "artifacts/kvikio/" + "e" * 64,
+        "artifacts/rmm/" + "d" * 64,
+    ]
     assert records[0]["build_input_digest"] == "e" * 64  # noqa: S101
 
 
@@ -161,7 +168,12 @@ def test_cli_fails_when_the_rows_family_dependencies_left_no_catalog(tmp_path, e
     references.mkdir()
     reference(references, "cucim", "cucim_conda_python_x86_64")
     output = tmp_path / "records.json"
-    for key in ("GITHUB_RUN_ID", "SCHEDULER_STATE", "REUSE_BINDINGS") + tuple(k for k in environment if k.startswith("RELEASE_")):
+    for key in (
+        "GITHUB_RUN_ID",
+        "SCHEDULER_STATE",
+        "REUSE_BINDINGS",
+        *(k for k in environment if k.startswith("RELEASE_")),
+    ):
         monkeypatch.setenv(key, environment[key])
     arguments = ["--references", str(references), "--train", str(train), "--output", str(output)]
     assert train_references.main([*arguments, "--target-unit", "conda:rapidsmpf", "--family", "conda"]) == 1  # noqa: S101
@@ -175,8 +187,8 @@ def test_cli_fails_when_the_rows_family_dependencies_left_no_catalog(tmp_path, e
 def test_setup_reads_its_catalogs_through_train_references():
     setup = SETUP.read_text()
     assert 'python3 "${script_directory}/train_references.py"' in setup  # noqa: S101
-    assert "--target-unit \"${candidate_unit_id}\"" in setup  # noqa: S101
-    assert "--family \"${RELEASE_CANDIDATE_ARTIFACT_FAMILY}\"" in setup  # noqa: S101
+    assert '--target-unit "${candidate_unit_id}"' in setup  # noqa: S101
+    assert '--family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}"' in setup  # noqa: S101
     # Every catalog it reads comes from there; setup no longer fetches them one at a time itself.
     assert "release-catalog-entries.*.json" not in setup  # noqa: S101
     module = (ROOT / "release-candidate-dependencies" / "train_references.py").read_text()

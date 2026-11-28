@@ -83,20 +83,22 @@ def select_references(
     candidates = []
     for path in paths:
         reference = json.loads(path.read_text())
-        if not isinstance(reference, dict) or reference.get("schema_version") != 4 or reference.get(
-            "storage_layout"
-        ) != 2:
+        if (
+            not isinstance(reference, dict)
+            or reference.get("schema_version") != 4
+            or reference.get("storage_layout") != 2
+        ):
             raise TrainReferenceError("candidate train contains a reference that does not use storage layout 2")
         artifact = str(reference.get("source_artifact") or "")
         if path.name != f"bundle-reference.{artifact}.json":
-            raise TrainReferenceError("candidate train contains a reference whose filename does not match its source artifact")
+            raise TrainReferenceError(
+                "candidate train contains a reference whose filename does not match its source artifact"
+            )
         if repositories is not None and str(reference.get("repository") or "").rsplit("/", 1)[-1] not in repositories:
             continue
         candidates.append((path, reference))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        bindings = list(
-            pool.map(lambda item: _script("reference-binding.sh", [str(item[0])], environment), candidates)
-        )
+        bindings = list(pool.map(lambda item: _script("reference-binding.sh", [str(item[0])], environment), candidates))
     selected: dict[str, Path] = {}
     attempts: dict[str, int] = {}
     kept: list[Path] = []

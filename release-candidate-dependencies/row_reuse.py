@@ -281,6 +281,8 @@ def _verify(s3: S3, args: argparse.Namespace, key_record: Any, artifact: str, po
 def find_reuse(s3: S3, args: argparse.Namespace, key_record: Any) -> tuple[str, str, dict[str, Any]] | None:
     """The newest earlier complete run indexed under the row's key, as (run, attempt, references), or None.
 
+    Index entries of the current run, any attempt, are ignored: a run never reuses itself.
+
     ``args`` names the row: key, repository, train_sha256, run_id, run_attempt, train_prefix and content_prefix.
     """
     repository_name = args.repository.rsplit("/", 1)[-1]
@@ -290,6 +292,10 @@ def find_reuse(s3: S3, args: argparse.Namespace, key_record: Any) -> tuple[str, 
         parts = key.removeprefix(prefix).split("/")
         match = RUN.fullmatch(parts[-1]) if len(parts) == 2 else None
         if match is None or not SAFE.fullmatch(parts[0]):
+            continue
+        if match[1] == args.run_id:
+            # Never this run's own earlier attempt: a binding that names the run itself is refused downstream and,
+            # being write-once, would leave the run unable to recover.
             continue
         runs.setdefault((int(match[1]), int(match[2])), {})[parts[0]] = key
 

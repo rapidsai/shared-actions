@@ -461,3 +461,24 @@ def test_a_verification_record_for_anything_else_is_not_trusted(tmp_path, change
     assert result.returncode == 0, result.stderr  # noqa: S101
     assert outputs == {"reused": "false"}  # noqa: S101
     assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}/kvikio/reuse-bindings").exists()  # noqa: S101
+
+
+# "Re-run all jobs" gives attempt 2 the same run id, and attempt 1 may already have indexed this row. A row must never
+# reuse its own run: reference-binding.sh refuses a binding that names the run itself ("is both reused and built"),
+# and the binding is write-once, so the run could not recover.
+def test_an_earlier_attempt_of_the_current_run_is_not_reused(tmp_path):
+    index_run(tmp_path / "s3", run=RUN, attempt="1")
+    result, outputs = run_reuse(tmp_path, attempt="2")
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs == {"reused": "false"}  # noqa: S101
+    assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}").exists()  # noqa: S101
+
+
+def test_the_current_run_is_skipped_for_an_older_complete_run(tmp_path):
+    index_run(tmp_path / "s3", run="400")
+    index_run(tmp_path / "s3", run=RUN, attempt="1", payload=b"own")
+    result, outputs = run_reuse(tmp_path, attempt="2")
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs == {"reused": "true", "run": "400.1"}  # noqa: S101
+    binding = s3(tmp_path, f"train-state/{TRAIN}/kvikio/reuse-bindings/{RUN}/{ARTIFACT}.json")
+    assert binding["source_run_id"] == "400"  # noqa: S101

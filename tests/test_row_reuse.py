@@ -39,6 +39,12 @@ if failure.split("=", 1)[0] == operation:
     print(failure.split("=", 1)[1], file=sys.stderr)
     sys.exit(254)
 path = root / value("--bucket") / value("--key") if "--key" in args else None
+# The build roles may list only under a prefix (their s3:ListBucket has an s3:prefix condition), so S3 answers a
+# read of a missing key with 403 AccessDenied, not 404.
+if os.environ.get("FAKE_AWS_MISSING_IS_DENIED") and operation in ("head-object", "get-object") and not path.is_file():
+    name = "HeadObject" if operation == "head-object" else "GetObject"
+    print(f"An error occurred (AccessDenied) when calling the {name} operation: Access Denied", file=sys.stderr)
+    sys.exit(254)
 if operation == "list-objects-v2":
     base = root / value("--bucket")
     prefix = value("--prefix")
@@ -151,7 +157,7 @@ def index_run(
     return reference, payload_sha
 
 
-def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail=""):
+def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail="", missing_is_denied=False):
     fake = tmp_path / "bin" / "aws"
     fake.parent.mkdir(exist_ok=True)
     fake.write_text(FAKE_AWS)
@@ -164,6 +170,7 @@ def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail="")
         "FAKE_S3": str(tmp_path / "s3"),
         "AWS_CALLS": str(tmp_path / "aws-calls"),
         "FAKE_AWS_FAIL": fail,
+        "FAKE_AWS_MISSING_IS_DENIED": "1" if missing_is_denied else "",
     }
     command = [
         sys.executable,
@@ -528,3 +535,34 @@ def test_a_binding_that_already_exists_with_different_content_is_not_overwritten
     assert "already exists with different content" in result.stderr  # noqa: S101
     assert outputs == {}  # noqa: S101
     assert (tmp_path / "s3" / "candidate-store" / binding).read_bytes() == b'{"other": true}'  # noqa: S101
+
+
+# The release-build and producer roles get 403, not 404, for a key that does not exist: IAM denies them s3:ListBucket
+# unless the request names a prefix (simulated 2026-11-29 for gha-oidc-rc-release-build), and S3 reports a missing
+# object as AccessDenied to a caller who may not list. A listing under the key's own prefix, which they may do, tells
+# the two apart.
+def test_an_incomplete_run_is_passed_over_when_missing_keys_are_reported_as_access_denied(tmp_path):
+    # Run 410 left no completion record: reading it is a read of a missing key.
+    index_run(tmp_path / "s3", run="400")
+    index_run(tmp_path / "s3", run="410", complete=False)
+    result, outputs = run_reuse(tmp_path, missing_is_denied=True)
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs == {"reused": "true", "run": "400.1"}  # noqa: S101
+
+
+def test_a_row_without_a_complete_earlier_run_builds_when_missing_keys_are_reported_as_access_denied(tmp_path):
+    index_run(tmp_path / "s3", complete=False)
+    result, outputs = run_reuse(tmp_path, missing_is_denied=True)
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs.get("reused") != "true"  # noqa: S101
+    assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}").exists()  # noqa: S101
+
+
+def test_access_denied_is_not_a_miss_when_the_listing_is_denied_too(tmp_path):
+    index_run(tmp_path / "s3")
+    stderr = "An error occurred (AccessDenied) when calling the ListObjectsV2 operation: Access Denied"
+    result, outputs = run_reuse(tmp_path, fail=f"list-objects-v2={stderr}", missing_is_denied=True)
+    assert result.returncode != 0  # noqa: S101
+    assert stderr in result.stderr  # noqa: S101
+    assert outputs == {}  # noqa: S101
+    assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}").exists()  # noqa: S101

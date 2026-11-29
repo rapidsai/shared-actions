@@ -50,8 +50,12 @@ class Miss(Exception):
 
 
 # What the AWS CLI prints for an object that does not exist: head-object says "(404) ... Not Found", get-object says
-# "(NoSuchKey)". Anything else (throttling, expired credentials, AccessDenied) is a failure, not a miss.
+# "(NoSuchKey)". Anything else (throttling, expired credentials) is a failure, not a miss.
 NOT_FOUND = re.compile(r"\(404\)|\(NoSuchKey\)|\bNot Found\b")
+# The build roles may list the bucket only under a prefix (their s3:ListBucket carries an s3:prefix condition), and S3
+# tells a caller who may not list that a missing object is 403 AccessDenied, not 404. A denied read is therefore a
+# miss only when a listing under the key itself, which those roles may make, shows the object is not there.
+DENIED = re.compile(r"\(403\)|\(AccessDenied\)|\bForbidden\b")
 PRECONDITION_FAILED = re.compile(r"\(PreconditionFailed\)|\(412\)")
 
 
@@ -70,10 +74,16 @@ class S3:
             raise SystemExit(f"cannot list s3://{self.bucket}/{prefix}: {result.stderr.strip()}")
         return [item["Key"] for item in (json.loads(result.stdout or "{}") or {}).get("Contents", [])]
 
+    def _missing(self, key: str, stderr: str) -> bool:
+        """Whether a failed read of ``key`` means the object does not exist; a failed listing raises."""
+        if NOT_FOUND.search(stderr):
+            return True
+        return bool(DENIED.search(stderr)) and key not in self.keys(key)
+
     def head(self, key: str) -> dict[str, Any] | None:
         result = self._aws("head-object", "--bucket", self.bucket, "--key", key, "--checksum-mode", "ENABLED")
         if result.returncode != 0:
-            if NOT_FOUND.search(result.stderr):
+            if self._missing(key, result.stderr):
                 return None
             raise SystemExit(f"cannot head s3://{self.bucket}/{key}: {result.stderr.strip()}")
         return json.loads(result.stdout)
@@ -82,7 +92,7 @@ class S3:
         with tempfile.NamedTemporaryFile() as handle:
             result = self._aws("get-object", "--bucket", self.bucket, "--key", key, handle.name)
             if result.returncode != 0:
-                if NOT_FOUND.search(result.stderr):
+                if self._missing(key, result.stderr):
                     return None
                 raise SystemExit(f"cannot get s3://{self.bucket}/{key}: {result.stderr.strip()}")
             return Path(handle.name).read_bytes()

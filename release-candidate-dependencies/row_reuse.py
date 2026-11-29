@@ -49,6 +49,12 @@ class Miss(Exception):
     """This candidate run cannot be reused."""
 
 
+# What the AWS CLI prints for an object that does not exist: head-object says "(404) ... Not Found", get-object says
+# "(NoSuchKey)". Anything else (throttling, expired credentials, AccessDenied) is a failure, not a miss.
+NOT_FOUND = re.compile(r"\(404\)|\(NoSuchKey\)|\bNot Found\b")
+PRECONDITION_FAILED = re.compile(r"\(PreconditionFailed\)|\(412\)")
+
+
 class S3:
     def __init__(self, bucket: str) -> None:
         self.bucket = bucket
@@ -67,14 +73,18 @@ class S3:
     def head(self, key: str) -> dict[str, Any] | None:
         result = self._aws("head-object", "--bucket", self.bucket, "--key", key, "--checksum-mode", "ENABLED")
         if result.returncode != 0:
-            return None
+            if NOT_FOUND.search(result.stderr):
+                return None
+            raise SystemExit(f"cannot head s3://{self.bucket}/{key}: {result.stderr.strip()}")
         return json.loads(result.stdout)
 
     def get(self, key: str) -> bytes | None:
         with tempfile.NamedTemporaryFile() as handle:
             result = self._aws("get-object", "--bucket", self.bucket, "--key", key, handle.name)
             if result.returncode != 0:
-                return None
+                if NOT_FOUND.search(result.stderr):
+                    return None
+                raise SystemExit(f"cannot get s3://{self.bucket}/{key}: {result.stderr.strip()}")
             return Path(handle.name).read_bytes()
 
     def put_once(self, key: str, data: bytes) -> None:
@@ -85,6 +95,8 @@ class S3:
             )
         if result.returncode == 0:
             return
+        if not PRECONDITION_FAILED.search(result.stderr):
+            raise SystemExit(f"cannot write s3://{self.bucket}/{key}: {result.stderr.strip()}")
         if self.get(key) != data:
             raise SystemExit(f"s3://{self.bucket}/{key} already exists with different content")
 

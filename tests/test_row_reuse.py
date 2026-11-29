@@ -34,6 +34,10 @@ def value(flag):
     return args[args.index(flag) + 1]
 assert args[0] == "s3api", args
 operation = args[1]
+failure = os.environ.get("FAKE_AWS_FAIL", "")
+if failure.split("=", 1)[0] == operation:
+    print(failure.split("=", 1)[1], file=sys.stderr)
+    sys.exit(254)
 path = root / value("--bucket") / value("--key") if "--key" in args else None
 if operation == "list-objects-v2":
     base = root / value("--bucket")
@@ -147,7 +151,7 @@ def index_run(
     return reference, payload_sha
 
 
-def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1"):
+def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail=""):
     fake = tmp_path / "bin" / "aws"
     fake.parent.mkdir(exist_ok=True)
     fake.write_text(FAKE_AWS)
@@ -159,6 +163,7 @@ def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1"):
         "PATH": f"{fake.parent}:{os.environ['PATH']}",
         "FAKE_S3": str(tmp_path / "s3"),
         "AWS_CALLS": str(tmp_path / "aws-calls"),
+        "FAKE_AWS_FAIL": fail,
     }
     command = [
         sys.executable,
@@ -482,3 +487,44 @@ def test_the_current_run_is_skipped_for_an_older_complete_run(tmp_path):
     assert outputs == {"reused": "true", "run": "400.1"}  # noqa: S101
     binding = s3(tmp_path, f"train-state/{TRAIN}/kvikio/reuse-bindings/{RUN}/{ARTIFACT}.json")
     assert binding["source_run_id"] == "400"  # noqa: S101
+
+
+# Only "not found" is a miss. Throttling, expired credentials or AccessDenied must stop the row with the CLI's own
+# message, not turn into a rebuild (head/get) or into "already exists with different content" (put).
+ACCESS_DENIED = "An error occurred (AccessDenied) when calling the {op} operation: Access Denied"
+THROTTLED = "An error occurred (SlowDown) when calling the {op} operation (reached max retries: 2): Slow down"
+
+
+@pytest.mark.parametrize("message", [ACCESS_DENIED, THROTTLED])
+@pytest.mark.parametrize("operation", ["head-object", "get-object"])
+def test_a_failed_read_other_than_not_found_fails_the_row_instead_of_missing(tmp_path, operation, message):
+    index_run(tmp_path / "s3")
+    stderr = message.format(op=operation)
+    result, outputs = run_reuse(tmp_path, fail=f"{operation}={stderr}")
+    assert result.returncode != 0  # noqa: S101
+    assert stderr in result.stderr  # noqa: S101
+    assert outputs == {}  # noqa: S101
+    assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}").exists()  # noqa: S101
+
+
+@pytest.mark.parametrize("message", [ACCESS_DENIED, THROTTLED])
+def test_a_failed_binding_write_other_than_a_precondition_failure_fails_the_row(tmp_path, message):
+    index_run(tmp_path / "s3")
+    stderr = message.format(op="PutObject")
+    result, outputs = run_reuse(tmp_path, fail=f"put-object={stderr}")
+    assert result.returncode != 0  # noqa: S101
+    assert stderr in result.stderr  # noqa: S101
+    assert "already exists" not in result.stderr  # noqa: S101
+    assert outputs == {}  # noqa: S101
+    assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}").exists()  # noqa: S101
+
+
+def test_a_binding_that_already_exists_with_different_content_is_not_overwritten(tmp_path):
+    index_run(tmp_path / "s3")
+    binding = f"train-state/{TRAIN}/kvikio/reuse-bindings/{RUN}/{ARTIFACT}.json"
+    put(tmp_path / "s3", binding, b'{"other": true}')
+    result, outputs = run_reuse(tmp_path)
+    assert result.returncode != 0  # noqa: S101
+    assert "already exists with different content" in result.stderr  # noqa: S101
+    assert outputs == {}  # noqa: S101
+    assert (tmp_path / "s3" / "candidate-store" / binding).read_bytes() == b'{"other": true}'  # noqa: S101

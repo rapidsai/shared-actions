@@ -545,6 +545,7 @@ def test_the_action_step_runs_the_plan_with_every_input(tmp_path):
         "ACTION_PATH": str(ACTION.parent),
         "MODE": "run",
         "MANIFEST": json.dumps(MANIFEST),
+        "MANIFEST_FILE": "",
         "IMAGE_MAP": json.dumps(IMAGES),
         "TRAIN_SHA256": CURRENT,
         "BUCKET": "candidate-store",
@@ -598,6 +599,7 @@ def test_the_action_step_passes_the_job_and_its_rows_in_job_mode(tmp_path):
         "JOB": "kvikio--cpp-build",
         "ROWS": json.dumps({"include": rows("arm64")}),
         "MANIFEST": json.dumps(MANIFEST),
+        "MANIFEST_FILE": "",
         "IMAGE_MAP": json.dumps(IMAGES),
         "TRAIN_SHA256": CURRENT,
         "BUCKET": "candidate-store",
@@ -998,3 +1000,79 @@ def test_the_action_caches_its_environment_by_python_and_pinned_requirements(tmp
     result, outputs = name("c", mode="later")
     assert result.returncode != 0 and "must be run, apply or job" in result.stderr  # noqa: S101
     assert outputs == {}  # noqa: S101
+
+
+def _run_plan_step(tmp_path, **overrides):
+    """Run the action's plan step with a recording interpreter; returns (result, argv file, manifest the plan saw)."""
+    import yaml
+
+    step = next(step for step in yaml.safe_load(ACTION.read_text())["runs"]["steps"] if step.get("id") == "plan")
+    recorded = tmp_path / "argv.json"
+    seen = tmp_path / "manifest-seen.json"
+    interpreter = tmp_path / "python"
+    interpreter.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$@\" > {recorded}\n"
+        'manifest="$(sed -n "/^--manifest$/{n;p;}" ' + str(recorded) + ')"\n'
+        f'cp "$manifest" {seen}\n'
+    )
+    interpreter.chmod(0o755)
+    environment = {
+        "PATH": os.environ["PATH"],
+        "ACTION_PATH": str(ACTION.parent),
+        "MODE": "run",
+        "MANIFEST": "",
+        "MANIFEST_FILE": "",
+        "IMAGE_MAP": json.dumps(IMAGES),
+        "TRAIN_SHA256": CURRENT,
+        "BUCKET": "candidate-store",
+        "TRAIN_PREFIX": "train-state",
+        "CONTENT_PREFIX": "artifacts",
+        "GITHUB_RUN_ID": RUN,
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "REUSE_PLAN_PYTHON": str(interpreter),
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_REPOSITORY": "rapidsai/release-tracking",
+        **overrides,
+    }
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", step["run"]], env=environment, capture_output=True, text=True, check=False
+    )
+    return result, recorded, seen
+
+
+def test_the_action_reads_the_manifest_from_a_file_so_its_size_has_no_environment_limit(tmp_path):
+    import yaml
+
+    action = yaml.safe_load(ACTION.read_text())
+    assert action["inputs"]["manifest-file"]["required"] is False  # noqa: S101
+    assert action["inputs"]["manifest"]["required"] is False  # noqa: S101
+    step = next(step for step in action["runs"]["steps"] if step.get("id") == "plan")
+    assert step["env"]["MANIFEST_FILE"] == "${{ inputs.manifest-file }}"  # noqa: S101
+    # Larger than Linux's 128 KiB limit for one environment value, which the manifest input could not exceed.
+    large = {**MANIFEST, "padding": "x" * 200_000}
+    manifest = tmp_path / "reuse-manifest.json"
+    manifest.write_text(json.dumps(large))
+    result, recorded, seen = _run_plan_step(tmp_path, MANIFEST_FILE=str(manifest))
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert json.loads(seen.read_text()) == large  # noqa: S101
+    assert "--manifest" in recorded.read_text().splitlines()  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({}, "exactly one of manifest and manifest-file"),
+        ({"MANIFEST": json.dumps(MANIFEST), "MANIFEST_FILE": "reuse-manifest.json"}, "exactly one of manifest"),
+        ({"MANIFEST_FILE": "no-such-manifest.json"}, "manifest-file no-such-manifest.json does not exist"),
+    ],
+)
+def test_the_action_refuses_no_manifest_two_manifests_or_a_missing_file(tmp_path, overrides, message):
+    result, recorded, _ = _run_plan_step(tmp_path, **overrides)
+    assert result.returncode != 0  # noqa: S101
+    assert message in result.stderr  # noqa: S101
+    # The plan never started, so nothing was decided or bound.
+    assert not recorded.exists()  # noqa: S101
+    assert not (tmp_path / "github-output").exists()  # noqa: S101

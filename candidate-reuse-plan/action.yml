@@ -28,8 +28,16 @@ inputs:
     description: >-
       JSON written by the release-file generator: schema_version 1 and the build jobs, each with id, repository,
       project, unit, family, entrypoint, identity (its static with: values), needs and matrix. A CI image job
-      (family container) needs no job and its matrix is the image matrix.
-    required: true
+      (family container) needs no job and its matrix is the image matrix. Give this or manifest-file, not both.
+    required: false
+    default: ""
+  manifest-file:
+    description: >-
+      Path of a file holding that manifest JSON, instead of manifest. An input reaches the plan as one environment
+      value, which Linux limits to 128 KiB; the 26.12 manifest was 82 KB with 18 projects enrolled. A file has no
+      such limit. The caller checks the file is the one its release file pins.
+    required: false
+    default: ""
   image-map:
     description: >-
       JSON object, candidate image key -> digest-pinned candidate image, for images not decided by this plan
@@ -150,6 +158,7 @@ runs:
         REUSE_PLAN_PYTHON: ${{ steps.install.outputs.python }}
         MODE: ${{ inputs.mode }}
         MANIFEST: ${{ inputs.manifest }}
+        MANIFEST_FILE: ${{ inputs.manifest-file }}
         IMAGE_MAP: ${{ inputs.image-map }}
         TRAIN_SHA256: ${{ inputs.candidate-train-sha256 }}
         BUCKET: ${{ inputs.candidate-bucket }}
@@ -159,9 +168,21 @@ runs:
         ROWS: ${{ inputs.rows }}
       run: |
         set -euo pipefail
-        manifest="$(mktemp)"
-        trap 'rm -f "${manifest}"' EXIT
-        printf '%s' "${MANIFEST}" > "${manifest}"
+        if [[ -n "${MANIFEST}" && -n "${MANIFEST_FILE}" ]] || [[ -z "${MANIFEST}" && -z "${MANIFEST_FILE}" ]]; then
+          echo "candidate-reuse-plan needs exactly one of manifest and manifest-file" >&2
+          exit 1
+        fi
+        if [[ -n "${MANIFEST_FILE}" ]]; then
+          if [[ ! -f "${MANIFEST_FILE}" ]]; then
+            echo "manifest-file ${MANIFEST_FILE} does not exist" >&2
+            exit 1
+          fi
+          manifest="${MANIFEST_FILE}"
+        else
+          manifest="$(mktemp)"
+          trap 'rm -f "${manifest}"' EXIT
+          printf '%s' "${MANIFEST}" > "${manifest}"
+        fi
         job_arguments=()
         if [[ "${MODE}" == job ]]; then
           job_arguments=(--job "${JOB}" --rows "${ROWS}")

@@ -206,7 +206,8 @@ done < <(jq -c '.entries[]' "${index_path}")
 if [[ "${prepare_conda_channel:-false}" == "true" ]] \
   && find "${destination}" -type f \( -name '*.conda' -o -name '*.tar.bz2' \) -print -quit | grep -q .; then
   mkdir -p "${destination}"/{linux-64,linux-aarch64,noarch}
-  conda index "${destination}" >&2
+  # One worker, as in index-conda-channel.sh: parallel workers contend for the SQLite cache.
+  conda index --threads 1 "${destination}" >&2
 fi
 # Record the artifact only now that its bytes were verified. A row whose earlier
 # build consumed a different digest is not reused (row_reuse.py).

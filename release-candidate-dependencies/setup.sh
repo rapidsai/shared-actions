@@ -789,7 +789,8 @@ if [[ "${arguments[0]:-}" == "build" ]]; then
         --build-lock "${RAPIDS_CANDIDATE_BUILD_LOCK_PACKAGE}" \
         --host-lock "${RAPIDS_CANDIDATE_HOST_LOCK_PACKAGE}" \
         --rapids-cmake-sha "${RAPIDS_CANDIDATE_RAPIDS_CMAKE_SHA}" \
-        --rapids-cmake-source "${RAPIDS_CANDIDATE_RAPIDS_CMAKE_SOURCE}")"
+        --rapids-cmake-source "${RAPIDS_CANDIDATE_RAPIDS_CMAKE_SOURCE}" \
+        --variant-config "${RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG}")"
       arguments+=(--ignore-recipe-variants --variant-config "${RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG}")
       # Match the frozen planner's build-number variant for recipes that use it.
       recipe_file="${arguments[$((index + 1))]}"

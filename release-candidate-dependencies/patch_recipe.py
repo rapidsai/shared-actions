@@ -14,6 +14,8 @@ from typing import NamedTuple
 
 import yaml
 
+VERSION_OPERATORS = ("=", ">", "<", "!", "~")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -21,6 +23,12 @@ def main() -> int:
     parser.add_argument("--build-lock", required=True)
     parser.add_argument("--host-lock", required=True)
     parser.add_argument("--rapids-cmake-sha", required=True)
+    parser.add_argument(
+        "--variant-config",
+        type=Path,
+        required=True,
+        help="The train's variant file, which rattler-build uses instead of the recipe's own.",
+    )
     parser.add_argument(
         "--rapids-cmake-source",
         required=True,
@@ -30,12 +38,15 @@ def main() -> int:
 
     source_is_directory = arguments.recipe.is_dir()
     recipe = _resolve_recipe(arguments.recipe, parser)
+    try:
+        exact_variant_keys = _exact_variant_keys(recipe, arguments.variant_config)
+    except ValueError as error:
+        parser.error(str(error))
     destination_directory = _copy_recipe_directory(recipe, arguments.build_lock, arguments.host_lock)
     destination_recipe = destination_directory / "recipe.yaml"
     document = yaml.safe_load(destination_recipe.read_text())
     if not isinstance(document, dict):
         parser.error(f"recipe must be a YAML mapping: {recipe}")
-    exact_variant_keys = _local_exact_variant_keys(recipe)
     outputs = document.get("outputs", [])
     if outputs is not None:
         if not isinstance(outputs, list):
@@ -218,6 +229,32 @@ def _local_exact_variant_keys(recipe: Path) -> set[str]:
                 and any(isinstance(value, str) and value.strip().startswith("==") for value in values)
             ):
                 keys.add(key)
+    return keys
+
+
+def _exact_variant_keys(recipe: Path, variant_config: Path) -> set[str]:
+    """Return the keys whose requirement needs the recipe's own ``==`` operator.
+
+    rattler-build reads only the train's variant file. Where the train keeps the
+    producer's ``==4.8.1`` spelling the value already carries the operator; only
+    a bare train value (``4.8.1``) needs ``==`` added to the requirement.
+    """
+    train = yaml.safe_load(variant_config.read_text())
+    if not isinstance(train, dict):
+        raise ValueError(f"train variant configuration is not a mapping: {variant_config}")
+    keys = set()
+    for key in sorted(_local_exact_variant_keys(recipe)):
+        values = train.get(key)
+        if values is None:
+            continue
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            raise ValueError(f"train variant {key} must be a list of strings: {values!r}")
+        with_operator = [value.strip().startswith(VERSION_OPERATORS) for value in values]
+        if all(with_operator):
+            continue
+        if any(with_operator):
+            raise ValueError(f"train variant {key} mixes values with and without an operator: {values!r}")
+        keys.add(key)
     return keys
 
 

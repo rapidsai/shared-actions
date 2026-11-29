@@ -95,3 +95,73 @@ def test_non_build_command_is_forwarded_without_recipe_patching(candidate_wrappe
     )
     if result.stdout.splitlines() != arguments:
         pytest.fail("candidate wrapper changed a non-build invocation")
+
+
+def _treelite_recipe(tmp_path, local_value):
+    recipe_directory = tmp_path / "libnvforest"
+    recipe_directory.mkdir()
+    (recipe_directory / "conda_build_config.yaml").write_text(yaml.safe_dump({"treelite_version_build": [local_value]}))
+    recipe = recipe_directory / "recipe.yaml"
+    recipe.write_text(
+        yaml.safe_dump(
+            {
+                "package": {"name": "libnvforest", "version": "26.12.00"},
+                "requirements": {"host": ["treelite ${{ treelite_version_build }}"]},
+            }
+        )
+    )
+    return recipe_directory
+
+
+def _patch_treelite_recipe(tmp_path, candidate_wrapper, train_values):
+    wrapper, environment = candidate_wrapper
+    Path(environment["RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG"]).write_text(
+        yaml.safe_dump({"python": ["3.12"], "treelite_version_build": train_values})
+    )
+    recipe_directory = _treelite_recipe(tmp_path, "==4.8.1")
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(wrapper), "build", "--recipe", str(recipe_directory)],
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return recipe_directory, result
+
+
+def _patched_host_requirements(result):
+    patched = Path(result.stdout.splitlines()[2]) / "recipe.yaml"
+    return yaml.safe_load(patched.read_text())["requirements"]["host"]
+
+
+def test_candidate_build_keeps_an_exact_operator_the_train_variant_already_carries(tmp_path, candidate_wrapper):
+    # Release run 46199648674: the train kept nvforest's "==4.8.1" and the patcher
+    # added another "==", so rattler-build rejected "treelite ====4.8.1".
+    _, result = _patch_treelite_recipe(tmp_path, candidate_wrapper, ["==4.8.1"])
+
+    if result.returncode != 0:
+        pytest.fail(f"candidate wrapper failed: {result.stderr}")
+    if "treelite ${{ treelite_version_build }}" not in _patched_host_requirements(result):
+        pytest.fail("candidate recipe added a second exact operator to a train value that already has one")
+
+
+def test_candidate_build_adds_the_local_exact_operator_to_a_bare_train_variant(tmp_path, candidate_wrapper):
+    _, result = _patch_treelite_recipe(tmp_path, candidate_wrapper, ["4.8.1"])
+
+    if result.returncode != 0:
+        pytest.fail(f"candidate wrapper failed: {result.stderr}")
+    if "treelite ==${{ treelite_version_build }}" not in _patched_host_requirements(result):
+        pytest.fail("candidate recipe lost the producer's exact operator for a bare train value")
+
+
+def test_candidate_build_refuses_train_variants_that_mix_operator_spellings(tmp_path, candidate_wrapper):
+    recipe_directory, result = _patch_treelite_recipe(tmp_path, candidate_wrapper, ["4.8.1", "==4.9.0"])
+
+    if result.returncode == 0:
+        pytest.fail("candidate wrapper accepted train values with and without an operator")
+    if "treelite_version_build" not in result.stderr or "operator" not in result.stderr:
+        pytest.fail(f"candidate wrapper did not explain the mixed spelling: {result.stderr}")
+    if result.stdout.strip():
+        pytest.fail("candidate wrapper forwarded a build after refusing the recipe")
+    if list(recipe_directory.parent.glob(".libnvforest.release-candidate-*")):
+        pytest.fail("candidate wrapper wrote a disposable recipe before refusing it")

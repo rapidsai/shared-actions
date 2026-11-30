@@ -123,7 +123,7 @@ fi
 # The train is the authorization boundary.  A missing record means the
 # coordinator did not stage this candidate correctly; guessing from S3 paths
 # would make unrelated outputs available to the job.
-aws s3 cp "${root}/release-train.json" "${workspace}/release-train.json"
+aws s3 cp --no-progress "${root}/release-train.json" "${workspace}/release-train.json"
 actual_train_sha256="$(jq -cSj 'del(.train_sha256)' "${workspace}/release-train.json" | sha256sum | awk '{print $1}')"
 if [[ "${actual_train_sha256}" != "${RELEASE_CANDIDATE_TRAIN_SHA256}" ]]; then
   echo "stored release train does not match RELEASE_CANDIDATE_TRAIN_SHA256" >&2
@@ -324,7 +324,7 @@ for receipt_name in locks variants; do
     exit 1
   fi
   receipt_file="${workspace}/${receipt_name}-receipt.json"
-  aws s3 cp "${root}/inputs/${receipt_path}" "${receipt_file}"
+  aws s3 cp --no-progress "${root}/inputs/${receipt_path}" "${receipt_file}"
   if [[ "$(sha256sum "${receipt_file}" | awk '{print $1}')" != "${receipt_sha256}" ]]; then
     echo "stored ${receipt_name} receipt does not match the release train" >&2
     exit 1
@@ -353,7 +353,7 @@ if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
       exit 1
     fi
     bootstrap_destination="${channel}/noarch/${bootstrap_filename}"
-    aws s3 cp "${root}/inputs/${bootstrap_path}" "${bootstrap_destination}"
+    aws s3 cp --no-progress "${root}/inputs/${bootstrap_path}" "${bootstrap_destination}"
     if [[ "$(sha256sum "${bootstrap_destination}" | awk '{print $1}')" != "${bootstrap_sha256}" ]]; then
       echo "stored Conda bootstrap package does not match the release train: ${bootstrap_filename}" >&2
       exit 1
@@ -374,7 +374,7 @@ wheel_constraint="$(bash "${script_directory}/wheel-constraint.sh" \
 # references are append-only across retries, so consuming that binding avoids
 # accidentally mixing a prior failed attempt into this build's dependencies.
 scheduler_state="${workspace}/scheduler-state.json"
-if ! aws s3 cp "${root}/scheduler-state.json" "${scheduler_state}" 2>/dev/null; then
+if ! aws s3 cp --no-progress "${root}/scheduler-state.json" "${scheduler_state}" 2>/dev/null; then
   printf '{"workflow_runs":{}}\n' >"${scheduler_state}"
 fi
 
@@ -382,11 +382,11 @@ fi
 # reusable release bytes plus an attempt-specific catalog/provenance envelope.
 # Resolve its bundle descriptors before downloading only the catalog envelopes
 # needed to choose build dependencies.
-aws s3 cp "${root}/" "${manifests}" --recursive --exclude '*' --include '*/bundle-reference.*.json'
+aws s3 cp --no-progress "${root}/" "${manifests}" --recursive --exclude '*' --include '*/bundle-reference.*.json'
 # Rows of this run that reused an earlier run's output say so here; see
 # reference-binding.sh for what such a binding must match to count.
 reuse_bindings="${workspace}/reuse-bindings"
-aws s3 cp "${root}/" "${reuse_bindings}" --recursive --exclude '*' \
+aws s3 cp --no-progress "${root}/" "${reuse_bindings}" --recursive --exclude '*' \
   --include "*/reuse-bindings/${GITHUB_RUN_ID:?current GitHub run ID is required}/*.json"
 # train_references.py keeps the references of the repositories this row may install from, decides each with
 # reference-binding.sh, keeps the newest bound attempt of each artifact, and fetches their catalogs in parallel
@@ -487,12 +487,12 @@ while IFS= read -r selection; do
         linux-64|linux-aarch64|noarch) destination="${channel}/${platform}" ;;
         *) echo "candidate Conda package has unsupported platform: ${platform}" >&2; exit 1 ;;
       esac
-      aws s3 cp "${source}" "${destination}/$(basename "${artifact_path}")"
+      aws s3 cp --no-progress "${source}" "${destination}/$(basename "${artifact_path}")"
       verify_download "${selection}" "${destination}/$(basename "${artifact_path}")"
       ;;
     *.whl)
       # upstream_selection.py already kept only wheels this row can install.
-      aws s3 cp "${source}" "${wheelhouse}/$(basename "${artifact_path}")"
+      aws s3 cp --no-progress "${source}" "${wheelhouse}/$(basename "${artifact_path}")"
       verify_download "${selection}" "${wheelhouse}/$(basename "${artifact_path}")"
       ;;
     *.tar.gz)
@@ -504,7 +504,7 @@ while IFS= read -r selection; do
       fi
       archive_discriminator="$(printf '%s' "${artifact_key}/${artifact_path}" | sha256sum | cut -c1-16)"
       archive_path="${workspace}/${archive_discriminator}-$(basename "${artifact_path}")"
-      aws s3 cp "${source}" "${archive_path}"
+      aws s3 cp --no-progress "${source}" "${archive_path}"
       verify_download "${selection}" "${archive_path}"
       if [[ "$(jq -r '.package.ecosystem' <<<"${selection}")" == "maven" ]]; then
         maven_repository="${workspace}/maven-repository"
@@ -629,7 +629,7 @@ if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
     # The enclosing function is called through command substitution. AWS also
     # writes transfer progress to stdout, so keep it out of the captured
     # package name for the later one-line GITHUB_ENV assignment.
-    aws s3 cp "${root}/inputs/${relative_path}" "${lock_path}" >&2
+    aws s3 cp --no-progress "${root}/inputs/${relative_path}" "${lock_path}" >&2
     actual_sha256="$(sha256sum "${lock_path}" | awk '{print $1}')"
     if [[ "${actual_sha256}" != "${expected_sha256}" ]]; then
       echo "stored ${section} lock does not match the release train" >&2
@@ -670,7 +670,7 @@ if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
       exit 1
     fi
     variant_config="${lock_workspace}/train-variants.yaml"
-    aws s3 cp "${root}/inputs/${variant_path}" "${variant_config}"
+    aws s3 cp --no-progress "${root}/inputs/${variant_path}" "${variant_config}"
     if [[ "$(sha256sum "${variant_config}" | awk '{print $1}')" != "${variant_sha256}" ]]; then
       echo "stored variant configuration does not match the release train" >&2
       exit 1

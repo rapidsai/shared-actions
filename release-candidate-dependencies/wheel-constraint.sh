@@ -51,7 +51,7 @@ record="$(python3 "${script_directory}/select_lock.py" \
 lock_path="$(jq -r '.path' <<<"${record}")"
 lock_sha256="$(jq -r '.sha256' <<<"${record}")"
 # stdout carries only the constraint path; the download log goes to stderr.
-aws s3 cp "${root}/inputs/${lock_path}" "${destination}" >&2
+aws s3 cp --no-progress "${root}/inputs/${lock_path}" "${destination}" >&2
 if [[ "$(sha256sum "${destination}" | awk '{print $1}')" != "${lock_sha256}" ]]; then
   rm -f "${destination}"
   echo "stored wheel lock does not match the release train" >&2

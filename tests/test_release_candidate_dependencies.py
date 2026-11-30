@@ -222,11 +222,11 @@ def _run_container_setup_without_a_channel(tmp_path, dependencies, prepare_conda
     aws.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        'if [[ "$1" != "s3" || "$2" != "cp" || "$3" != *"/release-train.json" ]]; then\n'
+        'if [[ "$1" != "s3" || "$2" != "cp" || "$3" != "--no-progress" || "$4" != *"/release-train.json" ]]; then\n'
         '  echo "unexpected aws request" >&2\n'
         "  exit 91\n"
         "fi\n"
-        'cp "${CANDIDATE_TEST_TRAIN}" "$4"\n',
+        'cp "${CANDIDATE_TEST_TRAIN}" "$5"\n',
         encoding="utf-8",
     )
     aws.chmod(0o755)
@@ -424,8 +424,8 @@ if sys.argv[1:3] == ["s3api", "list-objects-v2"]:
     keys = sorted(p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file())
     print(json.dumps({"Contents": [{"Key": k} for k in keys if k.startswith(prefix)]}))
     sys.exit(0)
-_, service, operation, source, destination, *options = sys.argv
-assert service == "s3" and operation == "cp"
+_, service, operation, progress, source, destination, *options = sys.argv
+assert service == "s3" and operation == "cp" and progress == "--no-progress", sys.argv
 parsed = urlparse(source)
 source_path = Path(os.environ["FAKE_S3_ROOT"]) / parsed.netloc / parsed.path.lstrip("/")
 destination_path = Path(destination)
@@ -1519,9 +1519,9 @@ def _run_wheel_constraint(tmp_path, family, python_version, *, lock_bytes=b"rmm-
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f'printf "%s\\n" "$*" >> {calls}\n'
-        f'if [[ "$1 $2 $3" != "s3 cp s3://bucket/train/inputs/{lock_path}" ]]; then exit 91; fi\n'
-        f'cp {stored} "$4"\n'
-        'echo "download: $3 to $4"\n',
+        f'if [[ "$1 $2 $3 $4" != "s3 cp --no-progress s3://bucket/train/inputs/{lock_path}" ]]; then exit 91; fi\n'
+        f'cp {stored} "$5"\n'
+        'echo "download: $4 to $5"\n',
         encoding="utf-8",
     )
     aws.chmod(0o755)

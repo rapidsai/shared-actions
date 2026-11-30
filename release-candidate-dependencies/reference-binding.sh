@@ -95,7 +95,7 @@ if [[ -f "${binding}" ]] && { jq -e 'has("reuse")' "${reference}" >/dev/null || 
     if [[ ! "${attempt}" =~ ^[0-9]+$ ]] || ((attempt < source_attempt)); then
       continue
     fi
-    aws s3 cp "s3://${bucket}/${key}" "${record}" >/dev/null
+    aws s3 cp --no-progress "s3://${bucket}/${key}" "${record}" >/dev/null
     if jq -e --arg t "${source_train}" --arg run "${source_run}" --arg attempt "${attempt}" \
         '. == {schema_version: 1, train_sha256: $t, run_id: $run, run_attempt: $attempt, result: "complete"}' \
         "${record}" >/dev/null; then
@@ -105,7 +105,7 @@ if [[ -f "${binding}" ]] && { jq -e 'has("reuse")' "${reference}" >/dev/null || 
   done < <(aws s3api list-objects-v2 --bucket "${bucket}" --prefix "${completions}" --output json \
     | jq -r '.Contents // [] | .[].Key')
   verified="${prefix}/${source_train}/verified/${repository_name}/${source_run}.${source_attempt}/${artifact}.json"
-  if aws s3 cp "s3://${bucket}/${verified}" "${record}" >/dev/null 2>&1 \
+  if aws s3 cp --no-progress "s3://${bucket}/${verified}" "${record}" >/dev/null 2>&1 \
     && jq -e --arg t "${source_train}" --arg repo "${repository_name}" --arg a "${artifact}" --arg run "${source_run}" \
       --arg attempt "${source_attempt}" --arg d "${digest}" \
       '. == {schema_version: 1, train_sha256: $t, repository: $repo, artifact: $a, run_id: $run,

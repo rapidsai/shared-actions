@@ -14,9 +14,9 @@ cat >"${temporary_directory}/bin/aws" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ "$1" == "s3" && "$2" == "cp" ]]; then
-  source="$3"
-  destination="$4"
+if [[ "$1" == "s3" && "$2" == "cp" && "$3" == "--no-progress" ]]; then
+  source="$4"
+  destination="$5"
   bucket_key="${source#s3://}"
   bucket="${bucket_key%%/*}"
   key="${bucket_key#*/}"

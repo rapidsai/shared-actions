@@ -46,13 +46,13 @@ from test_reuse_plan import (
 # reference-binding.sh reads completion records with `aws s3 cp`; the shared fake speaks only s3api.
 FAKE_AWS_WITH_CP = FAKE_AWS.replace(
     'assert args[0] == "s3api", args',
-    """if args[:2] == ["s3", "cp"]:
-    bucket, _, key = args[2].removeprefix("s3://").partition("/")
+    """if args[:3] == ["s3", "cp", "--no-progress"]:
+    bucket, _, key = args[3].removeprefix("s3://").partition("/")
     source = root / bucket / key
     if not source.is_file():
         print("fatal error: An error occurred (404) when calling the HeadObject operation", file=sys.stderr)
         sys.exit(1)
-    Path(args[3]).write_bytes(source.read_bytes())
+    Path(args[4]).write_bytes(source.read_bytes())
     sys.exit(0)
 assert args[0] == "s3api", args""",
 )

@@ -36,12 +36,12 @@ if args[:2] == ["s3api", "list-objects-v2"]:
     base = root / bucket
     keys = sorted(p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file())
     print(json.dumps({"Contents": [{"Key": k} for k in keys if k.startswith(prefix)]}))
-elif args[:2] == ["s3", "cp"]:
-    source = root / args[2].removeprefix("s3://")
+elif args[:3] == ["s3", "cp", "--no-progress"]:
+    source = root / args[3].removeprefix("s3://")
     if not source.exists():
         print("fatal error: An error occurred (404) when calling the HeadObject operation", file=sys.stderr)
         sys.exit(1)
-    shutil.copyfile(source, args[3])
+    shutil.copyfile(source, args[4])
 else:
     print("unexpected aws call: " + " ".join(args), file=sys.stderr)
     sys.exit(2)

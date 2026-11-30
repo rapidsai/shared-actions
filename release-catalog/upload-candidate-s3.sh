@@ -132,7 +132,7 @@ fi
 
 validation_directory="$(mktemp -d)"
 train_path="${validation_directory}/release-train.json"
-aws s3 cp \
+aws s3 cp --no-progress \
   "s3://${RELEASE_CANDIDATE_BUCKET}/${RELEASE_CANDIDATE_TRAIN_PREFIX}/${RELEASE_CANDIDATE_TRAIN_SHA256}/release-train.json" \
   "${train_path}"
 actual_train_sha256="$(jq -cSj 'del(.train_sha256)' "${train_path}" | sha256sum | awk '{print $1}')"

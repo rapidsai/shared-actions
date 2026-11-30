@@ -60,7 +60,7 @@ built_attempt="${run_attempt}"
 for (( attempt = run_attempt; attempt >= 1; attempt-- )); do
   attempt_directory="${reference_directory}/attempts/${attempt}"
   mkdir -p "${attempt_directory}"
-  aws s3 cp \
+  aws s3 cp --no-progress \
     "s3://${RELEASE_CANDIDATE_BUCKET:?candidate bucket is required}/${train_prefix}/${repository_name}/${run_id}.${attempt}/" \
     "${attempt_directory}" \
     --recursive --exclude '*' --include "*/bundle-reference.${artifact_name}.json" >&2
@@ -80,7 +80,7 @@ binding_path="${binding_root}/${repository_name}/reuse-bindings/${run_id}/${arti
 mkdir -p "${binding_path%/*}"
 reference_run="${run_id}"
 reference_attempt="${built_attempt}"
-if aws s3 cp "s3://${RELEASE_CANDIDATE_BUCKET}/${binding_key}" "${binding_path}" >/dev/null 2>&1; then
+if aws s3 cp --no-progress "s3://${RELEASE_CANDIDATE_BUCKET}/${binding_key}" "${binding_path}" >/dev/null 2>&1; then
   if [[ "${#references[@]}" -ne 0 ]]; then
     echo "${artifact_name} is both reused and built in run ${run_id}" >&2
     exit 1
@@ -95,7 +95,7 @@ if aws s3 cp "s3://${RELEASE_CANDIDATE_BUCKET}/${binding_key}" "${binding_path}"
   fi
   reused_reference="${reference_directory}/reused/bundle-reference.${artifact_name}.json"
   mkdir -p "${reused_reference%/*}"
-  aws s3 cp "s3://${RELEASE_CANDIDATE_BUCKET}/${train_prefix}/${repository_name}/${reference_run}.${reference_attempt}/${reused_digest}/bundle-reference.${artifact_name}.json" \
+  aws s3 cp --no-progress "s3://${RELEASE_CANDIDATE_BUCKET}/${train_prefix}/${repository_name}/${reference_run}.${reference_attempt}/${reused_digest}/bundle-reference.${artifact_name}.json" \
     "${reused_reference}" >&2
   printf '{"workflow_runs":{}}\n' >"${reference_directory}/no-bound-run.json"
   decision="$(SCHEDULER_STATE="${reference_directory}/no-bound-run.json" REUSE_BINDINGS="${binding_root}" \
@@ -146,7 +146,7 @@ if [[ "${artifact_key}" != "${expected_artifact_key}" \
   exit 1
 fi
 
-aws s3 cp "s3://${RELEASE_CANDIDATE_BUCKET}/${bundle_key}" "${catalog_path}" >&2
+aws s3 cp --no-progress "s3://${RELEASE_CANDIDATE_BUCKET}/${bundle_key}" "${catalog_path}" >&2
 if ! jq -e \
   --arg repository "${repository}" \
   --arg artifact_name "${artifact_name}" \
@@ -165,7 +165,7 @@ fi
 source_prefix="s3://${RELEASE_CANDIDATE_BUCKET}/${artifact_key}/"
 # Callers capture stdout as the downloaded directory. Keep AWS diagnostics on
 # stderr so they cannot become part of a Conda URL.
-if ! aws s3 cp "${source_prefix}" "${destination}" --recursive >&2; then
+if ! aws s3 cp --no-progress "${source_prefix}" "${destination}" --recursive >&2; then
   echo "candidate artifact is not available in this train: ${artifact_name}" >&2
   exit 1
 fi

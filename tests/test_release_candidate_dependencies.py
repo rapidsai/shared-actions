@@ -835,7 +835,7 @@ def test_candidate_dependency_action_forwards_the_producer_sha():
 
 
 def test_candidate_wheel_lock_lookup_passes_cuda_major():
-    setup = _SETUP.read_text()
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "wheel-constraint.sh").read_text()
     if '--cuda-major "${cuda_major}"' not in setup:
         pytest.fail("candidate wheel lock lookup must include the exact CUDA major")
 
@@ -1482,3 +1482,116 @@ def test_candidate_setup_gives_uv_the_wheelhouse_and_constraints():
     missing = [contract for contract in expected_contracts if contract not in setup]
     if missing:
         pytest.fail(f"candidate uv inputs are incomplete: {missing}")
+
+
+# cudf's Maven build installs cmake and ninja with uv in the ci-wheel image. gha-tools' rapids-init-uv refuses a
+# candidate build without the train's constraints, and setup exported them only for wheel rows, so every cudf
+# java-build row failed (release run 46461538619).
+_WHEEL_CONSTRAINT = Path(__file__).parents[1] / "release-candidate-dependencies" / "wheel-constraint.sh"
+
+
+def _run_wheel_constraint(tmp_path, family, python_version, *, lock_bytes=b"rmm-cu13==26.12.0\n", sha256=None):
+    import os
+
+    lock_path = "locks/wheel/x86_64-manylinux_2_28/cuda-13/python-3.12/requirements.txt"
+    receipt = tmp_path / "locks-receipt.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "wheel": [
+                    {
+                        "path": lock_path,
+                        "sha256": sha256 or hashlib.sha256(lock_bytes).hexdigest(),
+                        "scope": {"platform": "x86_64-manylinux_2_28", "cuda": "13", "python": "3.12"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    stored = tmp_path / "stored-lock.txt"
+    stored.write_bytes(lock_bytes)
+    calls = tmp_path / "aws-calls"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    aws = stub_bin / "aws"
+    aws.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> {calls}\n'
+        f'if [[ "$1 $2 $3" != "s3 cp s3://bucket/train/inputs/{lock_path}" ]]; then exit 91; fi\n'
+        f'cp {stored} "$4"\n'
+        'echo "download: $3 to $4"\n',
+        encoding="utf-8",
+    )
+    aws.chmod(0o755)
+    destination = tmp_path / "wheel-constraints.txt"
+    result = subprocess.run(  # noqa: S603
+        [
+            "/bin/bash",
+            str(_WHEEL_CONSTRAINT),
+            family,
+            python_version,
+            str(receipt),
+            "x86_64-manylinux_2_28",
+            "13",
+            "s3://bucket/train",
+            str(destination),
+        ],
+        env={**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, destination, calls
+
+
+@pytest.mark.parametrize("family", ["wheel", "maven"])
+def test_wheel_and_maven_rows_with_python_get_the_trains_wheel_lock_as_constraints(tmp_path, family):
+    result, destination, _calls = _run_wheel_constraint(tmp_path, family, "3.12")
+
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert result.stdout == f"{destination}\n"  # noqa: S101
+    assert destination.read_bytes() == b"rmm-cu13==26.12.0\n"  # noqa: S101
+
+
+@pytest.mark.parametrize(("family", "python_version"), [("conda", "3.12"), ("container", ""), ("maven", "")])
+def test_rows_that_resolve_no_python_packages_get_no_constraints(tmp_path, family, python_version):
+    result, destination, calls = _run_wheel_constraint(tmp_path, family, python_version)
+
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert result.stdout == ""  # noqa: S101
+    assert not destination.exists()  # noqa: S101
+    assert not calls.exists()  # noqa: S101
+
+
+def test_a_wheel_row_without_a_python_version_fails_before_downloading(tmp_path):
+    result, destination, calls = _run_wheel_constraint(tmp_path, "wheel", "")
+
+    assert result.returncode != 0  # noqa: S101
+    assert "wheel rows need a Python version" in result.stderr  # noqa: S101
+    assert not destination.exists()  # noqa: S101
+    assert not calls.exists()  # noqa: S101
+
+
+def test_a_stored_lock_that_does_not_match_the_train_fails_and_prints_no_path(tmp_path):
+    result, _destination, _calls = _run_wheel_constraint(tmp_path, "maven", "3.12", sha256="0" * 64)
+
+    assert result.returncode != 0  # noqa: S101
+    assert "stored wheel lock does not match the release train" in result.stderr  # noqa: S101
+    assert result.stdout == ""  # noqa: S101
+
+
+def test_a_maven_row_whose_python_has_no_wheel_lock_fails(tmp_path):
+    result, destination, _calls = _run_wheel_constraint(tmp_path, "maven", "3.13")
+
+    assert result.returncode != 0  # noqa: S101
+    assert "Python 3.13" in result.stderr  # noqa: S101
+    assert not destination.exists()  # noqa: S101
+
+
+def test_candidate_setup_takes_its_constraints_from_the_wheel_constraint_helper():
+    setup = _SETUP.read_text()
+
+    assert 'wheel_constraint="$(bash "${script_directory}/wheel-constraint.sh"' in setup  # noqa: S101
+    assert 'if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" == "wheel" ]]; then\n  wheel_lock_record=' not in setup  # noqa: S101

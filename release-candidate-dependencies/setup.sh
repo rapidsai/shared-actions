@@ -361,22 +361,15 @@ if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
   done
 fi
 
-wheel_constraint=""
-if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" == "wheel" ]]; then
-  wheel_lock_record="$(python3 "${script_directory}/select_lock.py" \
-    --locks "${lock_source}" \
-    --platform "${wheel_platform}" \
-    --cuda-major "${cuda_major}" \
-    --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION}")"
-  wheel_lock_path="$(jq -r '.path' <<<"${wheel_lock_record}")"
-  wheel_lock_sha256="$(jq -r '.sha256' <<<"${wheel_lock_record}")"
-  wheel_constraint="${workspace}/wheel-constraints.txt"
-  aws s3 cp "${root}/inputs/${wheel_lock_path}" "${wheel_constraint}"
-  if [[ "$(sha256sum "${wheel_constraint}" | awk '{print $1}')" != "${wheel_lock_sha256}" ]]; then
-    echo "stored wheel lock does not match the release train" >&2
-    exit 1
-  fi
-fi
+# Wheel rows, and Maven rows that carry a Python version, get the train's wheel lock as their constraints.
+wheel_constraint="$(bash "${script_directory}/wheel-constraint.sh" \
+  "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+  "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
+  "${lock_source}" \
+  "${wheel_platform}" \
+  "${cuda_major}" \
+  "${root}" \
+  "${workspace}/wheel-constraints.txt")"
 # The scheduler binds each repository to one exact GitHub run.  Candidate
 # references are append-only across retries, so consuming that binding avoids
 # accidentally mixing a prior failed attempt into this build's dependencies.

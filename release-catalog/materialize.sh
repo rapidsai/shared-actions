@@ -94,6 +94,14 @@ fi
 require_positive_integer "GITHUB_RUN_ATTEMPT" "${github_run_attempt}"
 require_positive_integer "GITHUB_RUN_ID" "${github_run_id}"
 
+# A release-file build job names itself so release tooling can match each
+# catalog document to one planned row (job, arch, CUDA, Python).
+candidate_job="${RELEASE_CANDIDATE_JOB:-}"
+if [[ -n "${candidate_job}" && ! "${candidate_job}" =~ ^[a-z0-9][a-z0-9-]*--[a-z0-9][a-z0-9-]*$ ]]; then
+  release_catalog_error "RELEASE_CANDIDATE_JOB must be a release-file job key such as project--job-name"
+  exit 1
+fi
+
 if [[ ! -d "${RELEASE_ARTIFACT_DIRECTORY}" ]]; then
   release_catalog_error "artifact-directory does not exist or is not a directory: ${RELEASE_ARTIFACT_DIRECTORY}"
   exit 1
@@ -576,6 +584,7 @@ jq -n -S \
   --arg run_id "${github_run_id}" \
   --arg sha "${source_sha}" \
   --arg workflow_ref "${github_workflow_ref}" \
+  --arg job "${candidate_job}" \
   --arg matrix_arch "${RELEASE_CANDIDATE_MATRIX_ARCH:-}" \
   --arg matrix_cuda_version "${RELEASE_CANDIDATE_MATRIX_CUDA_VERSION:-}" \
   --arg matrix_python_version "${RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION:-}" \
@@ -597,4 +606,5 @@ jq -n -S \
       }
     },
     entries: $entries
-  } | if $matrix_arch == "" and $matrix_cuda_version == "" and $matrix_python_version == "" then del(.source.matrix) else . end' >"${entries_path}"
+  } | if $matrix_arch == "" and $matrix_cuda_version == "" and $matrix_python_version == "" then del(.source.matrix) else . end
+    | if $job == "" then . else .source.job = $job end' >"${entries_path}"

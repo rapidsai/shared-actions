@@ -285,3 +285,36 @@ if RELEASE_CANDIDATE_PRODUCER_REPOSITORY="cuvs" \
 fi
 grep -Fx '[materialize.sh] Error: GITHUB_REPOSITORY must have owner/repository form' \
   "${temporary_directory}/invalid-producer.error"
+
+# A release-file build row names its job, so release tooling can check that
+# every planned row (job, arch, CUDA, Python) produced catalog entries.
+row_bundle="${temporary_directory}/row-bundle"
+mkdir -p "${row_bundle}"
+cp "${bundle_directory}/cuvs-java-26.08.0.jar" "${bundle_directory}/cuvs-java-package-identity.json" "${row_bundle}/"
+RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+  RELEASE_ARTIFACT_DIRECTORY="${row_bundle}" \
+  RELEASE_CANDIDATE_JOB="cuvs--java-build" \
+  RELEASE_CANDIDATE_MATRIX_ARCH="amd64" \
+  RELEASE_CANDIDATE_MATRIX_CUDA_VERSION="12.9.2" \
+  RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION="3.12" \
+  "${repository_root}/release-catalog/materialize.sh"
+jq -e '
+  .source.job == "cuvs--java-build"
+  and .source.matrix == {arch: "amd64", cuda_version: "12.9.2", python_version: "3.12"}
+' "$(realpath "${row_bundle}")/release-catalog-entries.json" >/dev/null
+
+# Without a job the field is absent, as before.
+jq -e '.source | has("job") | not' "${entries_path}" >/dev/null
+
+# A job key that is not a release-file <project>--<job> name is rejected.
+for bad_job in "cuvs" "Cuvs--Build" "cuvs--build/x" "--build" $'cuvs--build\nx'; do
+  if RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+    RELEASE_ARTIFACT_DIRECTORY="${row_bundle}" \
+    RELEASE_CANDIDATE_JOB="${bad_job}" \
+    "${repository_root}/release-catalog/materialize.sh" 2>"${temporary_directory}/invalid-job.error"; then
+    echo "materialize.sh unexpectedly accepted job key ${bad_job@Q}" >&2
+    exit 1
+  fi
+  grep -Fx '[materialize.sh] Error: RELEASE_CANDIDATE_JOB must be a release-file job key such as project--job-name' \
+    "${temporary_directory}/invalid-job.error"
+done

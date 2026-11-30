@@ -240,6 +240,17 @@ revision different from the workflow event. Direct callers must likewise set
 names the built source. Variables written to `GITHUB_ENV` are available to the
 action when it runs as a subsequent job step.
 
+## Planned build rows
+
+A build job in a generated release file passes its release-file job key
+(`project--job-name`, for example `raft--cpp-build`) as `candidate-job` to
+`release-catalog-dispatch`. The companion records it as `source.job`, next to
+the row's `source.matrix` (`arch`, `cuda_version`, `python_version`). Release
+tooling freezes the planned rows of every package unit and uses these fields to
+check that each planned row, and no other, produced catalog entries. A key that
+is not of that form is rejected. When `candidate-job` is empty the field is
+omitted, as for builds outside a release file.
+
 ## Candidate build reuse
 
 For a release-candidate build, `release-candidate-dependencies` writes

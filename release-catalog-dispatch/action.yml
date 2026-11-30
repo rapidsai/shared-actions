@@ -33,6 +33,12 @@ inputs:
     description: Whether to upload the generated bundle to the candidate store.
     required: false
     default: "false"
+  candidate-job:
+    description: >-
+      Release-file job key (project--job-name) of the producing build row. Recorded as source.job so release
+      tooling can check that every planned row produced catalog entries.
+    required: false
+    default: ""
   candidate-matrix-arch:
     description: Canonical RAPIDS architecture for the producing job.
     required: false
@@ -84,6 +90,7 @@ runs:
         RELEASE_SOURCE_SHA: ${{ env.RAPIDS_SHA }}
         RELEASE_SOURCE_ARTIFACT_NAME: ${{ inputs.source-artifact-name }}
         RELEASE_CATALOG_KEY: ${{ steps.configuration.outputs.release_catalog_key }}
+        RELEASE_CANDIDATE_JOB: ${{ inputs.candidate-job }}
         RELEASE_CANDIDATE_MATRIX_ARCH: ${{ inputs.candidate-matrix-arch }}
         RELEASE_CANDIDATE_MATRIX_CUDA_VERSION: ${{ inputs.candidate-matrix-cuda-version }}
         RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION: ${{ inputs.candidate-matrix-python-version }}

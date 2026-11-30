@@ -76,6 +76,7 @@ cat >"${temporary_directory}/bundle/release-catalog-entries.conda.json" <<'EOF'
     "workflow_ref": "rapidsai/example/.github/workflows/build.yaml@refs/heads/main",
     "run_id": "101",
     "run_attempt": "1",
+    "job_id": "5550101",
     "matrix": {"arch": "x86_64", "cuda_version": "12.0", "python_version": "3.12"}
   },
   "entries": [{
@@ -205,6 +206,29 @@ if jq -e 'tostring | test("run_id|run_attempt")' "${canonical}/artifact-index.js
 fi
 jq -e '.source_run_id == "101" and .source_run_attempt == "1"' \
   "${train}/101.1/${artifact_digest}/bundle-reference.conda.json" >/dev/null
+
+# The job ID names this execution, like run and attempt, so it must reach the
+# per-run companion but never the content-addressed record or reuse identity.
+jq -e '.source.job_id == "5550101"' "${train}/101.1/${artifact_digest}/release-catalog-entries.conda.json" >/dev/null
+if grep -rq "5550101\|job_id" "${canonical}/build-record.json" "${canonical}/artifact-index.json"; then
+  echo "canonical candidate records contain the producing job ID" >&2
+  exit 1
+fi
+# Two jobs claiming the same run, attempt and canonical digest are ambiguous: the
+# job ID must not change the digest, and the train companion is immutable, so a
+# second job ID fails closed and leaves the first companion untouched.
+cp "${temporary_directory}/bundle/release-catalog-entries.conda.json" "${temporary_directory}/entries.original"
+jq '.source.job_id = "5550202"' "${temporary_directory}/entries.original" >"${temporary_directory}/bundle/release-catalog-entries.conda.json"
+objects_before="$(wc -l <"${temporary_directory}/put-objects.log")"
+if run_upload 1 "${base_implementation_revisions}" >/dev/null 2>"${temporary_directory}/other-job.error"; then
+  echo "candidate upload accepted a second job ID for the same run, attempt and digest" >&2
+  exit 1
+fi
+command cp -f "${temporary_directory}/entries.original" "${temporary_directory}/bundle/release-catalog-entries.conda.json"
+grep -qF "existing candidate object has different bytes" "${temporary_directory}/other-job.error"
+[[ "$(wc -l <"${temporary_directory}/put-objects.log")" == "${objects_before}" ]]
+[[ "$(find "${artifact_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \;)" == "${artifact_digest}" ]]
+jq -e '.source.job_id == "5550101"' "${train}/101.1/${artifact_digest}/release-catalog-entries.conda.json" >/dev/null
 
 # A train-generated run uploads for the producer it builds, not for the
 # repository that runs the job: every key must carry the producer's name.

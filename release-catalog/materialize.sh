@@ -93,6 +93,14 @@ if [[ -n "${RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES:-}" ]]; then
 fi
 require_positive_integer "GITHUB_RUN_ATTEMPT" "${github_run_attempt}"
 require_positive_integer "GITHUB_RUN_ID" "${github_run_id}"
+# GitHub exposes the numeric job ID only through the job context, so the
+# workflow passes it in. Optional for callers outside the candidate workflows;
+# when present it must be exact, never trimmed or guessed.
+github_job_id="${RELEASE_CANDIDATE_JOB_ID:-}"
+if [[ -n "${github_job_id}" ]]; then
+  require_single_line "RELEASE_CANDIDATE_JOB_ID" "${github_job_id}"
+  require_positive_integer "RELEASE_CANDIDATE_JOB_ID" "${github_job_id}"
+fi
 
 if [[ ! -d "${RELEASE_ARTIFACT_DIRECTORY}" ]]; then
   release_catalog_error "artifact-directory does not exist or is not a directory: ${RELEASE_ARTIFACT_DIRECTORY}"
@@ -574,6 +582,7 @@ jq -n -S \
   --arg repository "${github_repository}" \
   --arg run_attempt "${github_run_attempt}" \
   --arg run_id "${github_run_id}" \
+  --arg job_id "${github_job_id}" \
   --arg sha "${source_sha}" \
   --arg workflow_ref "${github_workflow_ref}" \
   --arg matrix_arch "${RELEASE_CANDIDATE_MATRIX_ARCH:-}" \
@@ -597,4 +606,5 @@ jq -n -S \
       }
     },
     entries: $entries
-  } | if $matrix_arch == "" and $matrix_cuda_version == "" and $matrix_python_version == "" then del(.source.matrix) else . end' >"${entries_path}"
+  } | if $matrix_arch == "" and $matrix_cuda_version == "" and $matrix_python_version == "" then del(.source.matrix) else . end
+    | if $job_id == "" then . else .source.job_id = $job_id end' >"${entries_path}"

@@ -285,3 +285,32 @@ if RELEASE_CANDIDATE_PRODUCER_REPOSITORY="cuvs" \
 fi
 grep -Fx '[materialize.sh] Error: GITHUB_REPOSITORY must have owner/repository form' \
   "${temporary_directory}/invalid-producer.error"
+
+# The producing job's numeric ID lets a developer go from a package to the exact
+# build log. It is optional for callers outside the candidate workflows, but a
+# value that is present must be a canonical positive integer, and a rejected value
+# must not leave a companion behind.
+job_id_bundle="${temporary_directory}/job-id-bundle"
+mkdir -p "${job_id_bundle}"
+cp "${bundle_directory}/cuvs-java-26.08.0.jar" "${bundle_directory}/cuvs-java-package-identity.json" "${job_id_bundle}/"
+jq -e '.source | has("job_id") | not' "$(realpath "${bundle_directory}")/release-catalog-entries.json" >/dev/null
+RELEASE_CANDIDATE_JOB_ID="987654321" RELEASE_ARTIFACT_DIRECTORY="${job_id_bundle}" \
+  RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+  "${repository_root}/release-catalog/materialize.sh"
+jq -e '.source.job_id == "987654321" and .source.run_id == "1234" and .source.run_attempt == "1"' \
+  "$(realpath "${job_id_bundle}")/release-catalog-entries.json" >/dev/null
+
+for bad_job_id in 0 01 abc "12 3" -5 $'1\n2'; do
+  rejected_bundle="${temporary_directory}/rejected-job-id-bundle"
+  rm -rf "${rejected_bundle}"
+  mkdir -p "${rejected_bundle}"
+  cp "${bundle_directory}/cuvs-java-26.08.0.jar" "${bundle_directory}/cuvs-java-package-identity.json" "${rejected_bundle}/"
+  if RELEASE_CANDIDATE_JOB_ID="${bad_job_id}" RELEASE_ARTIFACT_DIRECTORY="${rejected_bundle}" \
+    RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+    "${repository_root}/release-catalog/materialize.sh" 2>"${temporary_directory}/invalid-job-id.error"; then
+    echo "materialize.sh unexpectedly accepted RELEASE_CANDIDATE_JOB_ID=${bad_job_id@Q}" >&2
+    exit 1
+  fi
+  grep -Eq 'RELEASE_CANDIDATE_JOB_ID must be a (positive integer|single-line string)' "${temporary_directory}/invalid-job-id.error"
+  test ! -e "$(realpath "${rejected_bundle}")/release-catalog-entries.json"
+done

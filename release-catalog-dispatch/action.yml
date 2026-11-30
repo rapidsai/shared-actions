@@ -45,6 +45,12 @@ inputs:
     description: Python version for the producing job.
     required: false
     default: ""
+  candidate-job-id:
+    description: >-
+      Numeric ID of the producing job (`job.check_run_id`), recorded so a developer
+      can fetch that job's log. Empty omits it. Never part of reuse keys.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -87,6 +93,7 @@ runs:
         RELEASE_CANDIDATE_MATRIX_ARCH: ${{ inputs.candidate-matrix-arch }}
         RELEASE_CANDIDATE_MATRIX_CUDA_VERSION: ${{ inputs.candidate-matrix-cuda-version }}
         RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION: ${{ inputs.candidate-matrix-python-version }}
+        RELEASE_CANDIDATE_JOB_ID: ${{ inputs.candidate-job-id }}
         RELEASE_CANDIDATE_CATALOG_SHARED_ACTIONS_REPOSITORY: ${{ github.action_repository }}
         RELEASE_CANDIDATE_PRODUCER_REPOSITORY: ${{ inputs.producer-repository }}
       run: "${IMPLEMENTATION_PATH}/materialize.sh"

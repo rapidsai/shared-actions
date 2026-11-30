@@ -547,6 +547,7 @@ def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | No
     for field, label in (
         ("build_policy", "build policy"),
         ("source_inputs", "build sources or tools"),
+        ("versions", "package versions"),
         ("build_implementation_repositories", "tooling repositories"),
         ("refresh_key", "image refresh key"),
     ):

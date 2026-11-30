@@ -5,7 +5,8 @@
 
 The key covers the producer commit, the row (unit, family, architecture, CUDA and Python), the build it runs (its
 release entrypoint and that workflow's inputs), the train's tooling commits, the frozen build inputs dependency
-setup assembled, the exact upstream artifacts the row consumed and the digest-pinned image the row runs in. A
+setup assembled (among them the train's release version and frozen package versions, which the row's packages are
+stamped with), the exact upstream artifacts the row consumed and the digest-pinned image the row runs in. A
 repository's C++ and Python builds share every row field, so only the build tells them apart. It leaves out run and
 attempt IDs, the build timestamp and date, which only stamp versions, the train digest, so a later train can reuse,
 and the image map, since the row's own image is already in the key. Every other workflow input is in the key, so a

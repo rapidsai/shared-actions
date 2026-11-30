@@ -95,6 +95,8 @@ printf '{"schema_version":1,"dependencies":[]}\n' >"${temporary_directory}/upstr
 implementation_repositories='{"gha-tools":"rapidsai/gha-tools","shared-actions":"rapidsai/shared-actions","shared-workflows":"rapidsai/shared-workflows"}'
 cat >"${temporary_directory}/release-train.json" <<'EOF'
 {
+  "release_version": "26.10",
+  "version_contract": {"source_tag": "v26.10.00", "package_versions": {"conda": "26.10.00"}},
   "release_units": [
     {"id":"conda:example","artifact_family":"conda","dependencies":["source:foo"]},
     {"id":"source:foo","artifact_family":"source","repository":"foo","source_revision":"ffffffffffffffffffffffffffffffffffffffff"}
@@ -116,9 +118,15 @@ bash "${repository_root}/release-candidate-dependencies/write-source-inputs.sh" 
   --train "${temporary_directory}/release-train.json" \
   --output "${temporary_directory}/source-inputs.json" \
   --target-unit conda:example
+# The versions dependency setup writes into a row's build inputs, from the train.
+train_versions() {
+  python3 "${repository_root}/release-candidate-dependencies/row_key_inputs.py" versions \
+    --train "${temporary_directory}/release-train.json"
+}
 jq -cnS \
   --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" \
-  '{schema_version:1,train_inputs:{lock_receipt_sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:true},build_implementation_repositories:{"gha-tools":"rapidsai/gha-tools","shared-actions":"rapidsai/shared-actions","shared-workflows":"rapidsai/shared-workflows"},source_inputs:$source_inputs}' \
+  --argjson versions "$(train_versions)" \
+  '{schema_version:1,train_inputs:{lock_receipt_sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:true},build_implementation_repositories:{"gha-tools":"rapidsai/gha-tools","shared-actions":"rapidsai/shared-actions","shared-workflows":"rapidsai/shared-workflows"},source_inputs:$source_inputs,versions:$versions}' \
   >"${temporary_directory}/candidate-build-inputs.json"
 
 run_upload() {
@@ -345,21 +353,21 @@ if [[ "${#artifact_digests[@]}" -ne 5 ]]; then
   echo "empty build timestamp was not accepted as a stable build input" >&2
   exit 1
 fi
-jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:true},source_inputs:$source_inputs}' >"${temporary_directory}/candidate-build-inputs.json"
+jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" --argjson versions "$(train_versions)" '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:true},source_inputs:$source_inputs,versions:$versions}' >"${temporary_directory}/candidate-build-inputs.json"
 run_upload 7 "${base_implementation_revisions}"
 mapfile -t artifact_digests < <(find "${artifact_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
 if [[ "${#artifact_digests[@]}" -ne 6 ]]; then
   echo "train lock receipt change did not create a distinct build-input digest" >&2
   exit 1
 fi
-jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},build_policy:{sccache:true},source_inputs:$source_inputs}' >"${temporary_directory}/candidate-build-inputs.json"
+jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" --argjson versions "$(train_versions)" '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},build_policy:{sccache:true},source_inputs:$source_inputs,versions:$versions}' >"${temporary_directory}/candidate-build-inputs.json"
 run_upload 8 "${base_implementation_revisions}"
 mapfile -t artifact_digests < <(find "${artifact_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
 if [[ "${#artifact_digests[@]}" -ne 7 ]]; then
   echo "train variant receipt change did not create a distinct build-input digest" >&2
   exit 1
 fi
-jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:false},source_inputs:$source_inputs}' >"${temporary_directory}/candidate-build-inputs.json"
+jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" --argjson versions "$(train_versions)" '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:false},source_inputs:$source_inputs,versions:$versions}' >"${temporary_directory}/candidate-build-inputs.json"
 run_upload 9 "${base_implementation_revisions}"
 mapfile -t artifact_digests < <(find "${artifact_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
 if [[ "${#artifact_digests[@]}" -ne 8 ]]; then
@@ -395,6 +403,43 @@ run_upload 11 "${base_implementation_revisions}"
 mapfile -t artifact_digests < <(find "${artifact_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
 if [[ "${#artifact_digests[@]}" -ne 10 ]]; then
   echo "source-only dependency revision change did not create a distinct build-input digest" >&2
+  exit 1
+fi
+# The build record holds the versions the row was stamped with, so reuse
+# discovery compares them.
+version_record="$(find "${artifact_root}" -name build-record.json -newer "${temporary_directory}/release-train.json" -print -quit)"
+jq -e --argjson versions "$(train_versions)" '.candidate_build_inputs.versions == $versions' "${version_record}" >/dev/null
+# Build inputs without the train's versions, or with other versions, are rejected
+# before anything is written.
+command cp -f "${temporary_directory}/candidate-build-inputs.json" "${temporary_directory}/candidate-build-inputs.valid.json"
+for bad_versions in 'del(.versions)' '.versions.package_versions.conda = "26.10.01"' '.versions.release_version = "26.12"'; do
+  jq -cS "${bad_versions}" "${temporary_directory}/candidate-build-inputs.valid.json" \
+    >|"${temporary_directory}/candidate-build-inputs.json"
+  before_versions="$(wc -l <"${temporary_directory}/put-objects.log")"
+  if run_upload 11 "${base_implementation_revisions}" >/dev/null 2>"${temporary_directory}/versions.error"; then
+    echo "upload accepted build inputs whose versions are not the train's (${bad_versions})" >&2
+    exit 1
+  fi
+  grep -qF "RELEASE_CANDIDATE_BUILD_INPUTS is invalid" "${temporary_directory}/versions.error"
+  [[ "$(wc -l <"${temporary_directory}/put-objects.log")" == "${before_versions}" ]]
+done
+command cp -f "${temporary_directory}/candidate-build-inputs.valid.json" "${temporary_directory}/candidate-build-inputs.json"
+# A train that changes only versions (alpha to final on the same commits) gives
+# a distinct build-input digest, so its packages are never the old version's.
+jq '.version_contract.package_versions.conda = "26.10.01"' \
+  "${temporary_directory}/release-train.json" >"${temporary_directory}/release-train.changed.json"
+mv "${temporary_directory}/release-train.changed.json" "${temporary_directory}/release-train.json"
+train_sha256="$(jq -cSj 'del(.train_sha256)' "${temporary_directory}/release-train.json" | sha256sum | awk '{print $1}')"
+mkdir -p "${temporary_directory}/s3/candidate-store/train-state/${train_sha256}"
+cp "${temporary_directory}/release-train.json" \
+  "${temporary_directory}/s3/candidate-store/train-state/${train_sha256}/release-train.json"
+jq -cS --argjson versions "$(train_versions)" '.versions = $versions' \
+  "${temporary_directory}/candidate-build-inputs.json" >|"${temporary_directory}/candidate-build-inputs.changed.json"
+mv "${temporary_directory}/candidate-build-inputs.changed.json" "${temporary_directory}/candidate-build-inputs.json"
+run_upload 11 "${base_implementation_revisions}"
+mapfile -t artifact_digests < <(find "${artifact_root}" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
+if [[ "${#artifact_digests[@]}" -ne 11 ]]; then
+  echo "version-only train change did not create a distinct build-input digest" >&2
   exit 1
 fi
 
@@ -475,7 +520,8 @@ jq -e -n --slurpfile first "${artifact_root}/${first_execution}/build-record.jso
 jq -n \
   --argjson implementations "${base_implementation_revisions}" \
   --argjson repositories "${implementation_repositories}" \
-  '{release_units:[{id:"container:ci-images",artifact_family:"container",dependencies:[]}],
+  '{release_version:"26.12",
+    release_units:[{id:"container:ci-images",artifact_family:"container",dependencies:[]}],
     source_revisions:{"ci-imgs":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
     github_repositories:{"ci-imgs":"rapidsai/ci-imgs"},
     build_tool_revisions:{"dependency-file-generator":"1111111111111111111111111111111111111111",
@@ -494,8 +540,8 @@ bash "${repository_root}/release-candidate-dependencies/write-source-inputs.sh" 
   --train "${temporary_directory}/release-train.json" \
   --output "${temporary_directory}/source-inputs.json" --target-unit container:ci-images
 jq -cnS --argjson source_inputs "$(cat "${temporary_directory}/source-inputs.json")" \
-  --argjson repositories "${implementation_repositories}" \
-  '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:false},build_implementation_repositories:$repositories,source_inputs:$source_inputs}' \
+  --argjson repositories "${implementation_repositories}" --argjson versions "$(train_versions)" \
+  '{schema_version:1,train_inputs:{lock_receipt_sha256:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",variant_receipt_sha256:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},build_policy:{sccache:false},build_implementation_repositories:$repositories,source_inputs:$source_inputs,versions:$versions}' \
   >"${temporary_directory}/candidate-build-inputs.json"
 mkdir -p "${temporary_directory}/bundle/container"
 printf 'resolved image archive bytes\n' >"${temporary_directory}/bundle/container/image.tar.gz"

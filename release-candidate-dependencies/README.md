@@ -60,7 +60,9 @@ repository's bound run work as before.
 A row's reuse key covers everything that decides its output: the producer
 commit, the row (unit, family, arch, CUDA, Python), the release entrypoint and
 the release file's static `with:` values for its job (`row-identity`), the
-train's tooling, its build inputs (`row_key_inputs.py`), the upstream packages
+train's tooling, its build inputs (`row_key_inputs.py`, including the train's
+release version and frozen package version maps the row's packages are stamped
+from, so a train that changes only versions rebuilds), the upstream packages
 it installs (`upstream_selection.py`, by their catalog sha256, which setup
 checks every download against) and its runtime image. Nothing bound to one run
 or one train is in it.

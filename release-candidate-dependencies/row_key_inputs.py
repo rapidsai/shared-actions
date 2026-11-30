@@ -53,8 +53,38 @@ def _repositories(train: dict[str, Any]) -> dict[str, str]:
     return repositories
 
 
+_RELEASE_VERSION = re.compile(r"[0-9]{2}\.[0-9]{2}\Z")
+
+
+def versions(train: dict[str, Any]) -> dict[str, Any]:
+    """The versions setup gives a row's build, which stamps them into its packages.
+
+    The train's YY.MM release version and the frozen family and unit package versions, validated as setup.sh validates
+    them before exporting RAPIDS_RELEASE_CANDIDATE_VERSION and RAPIDS_RELEASE_CANDIDATE_UNIT_VERSIONS. A row's own unit
+    version (RAPIDS_RELEASE_CANDIDATE_UNIT_VERSION) and a wheel's CMake source version are selected from these, and a
+    build may read another unit's version from them to pin it. So a train that changes only versions, such as alpha to
+    final on the same commits, keys every row anew instead of reusing packages stamped with the old version. The whole
+    maps are keyed, not only the row's unit, so the inputs stay train-wide (release-scripts compares them for a
+    repository's several units) and cover what a build reads of other units. The contract's source tag is not given to
+    the build and is left out.
+    """
+    release_version = train.get("release_version")
+    if not isinstance(release_version, str) or _RELEASE_VERSION.fullmatch(release_version) is None:
+        raise ValueError("release train has no valid release_version")
+    contract = train.get("version_contract", {})
+    if not isinstance(contract, dict):
+        raise ValueError("release train version_contract must be an object")
+    maps = {}
+    for name in ("package_versions", "unit_package_versions"):
+        value = contract.get(name, {})
+        if not isinstance(value, dict) or not all(isinstance(version, str) and version for version in value.values()):
+            raise ValueError(f"release train version_contract.{name} must map names to version strings")
+        maps[name] = dict(value)
+    return {"release_version": release_version, **maps}
+
+
 def build_inputs(train: dict[str, Any], source_inputs: dict[str, Any]) -> dict[str, Any]:
-    """The train-wide inputs of one unit's build: receipts, build policy, tooling repositories and its sources."""
+    """The train-wide inputs of one unit's build: receipts, build policy, tooling repositories, versions and sources."""
     receipts = train.get("input_receipts")
     if not isinstance(receipts, dict):
         raise ValueError("release train must contain checksum-addressed input receipts; regenerate the train")
@@ -71,6 +101,7 @@ def build_inputs(train: dict[str, Any], source_inputs: dict[str, Any]) -> dict[s
         "build_policy": _build_policy(train),
         "build_implementation_repositories": _repositories(train),
         "source_inputs": source_inputs,
+        "versions": versions(train),
     }
 
 
@@ -155,12 +186,14 @@ def _write(value: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Print the build inputs or the upstream inputs as JSON."""
+    """Print the build inputs, their versions, the upstream inputs or an image row's inputs as JSON."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build-inputs")
     build.add_argument("--train", required=True, type=Path)
     build.add_argument("--source-inputs", required=True, type=Path)
+    version_parser = commands.add_parser("versions", help="Print the versions the build inputs hold.")
+    version_parser.add_argument("--train", required=True, type=Path)
     upstream = commands.add_parser("upstream")
     upstream.add_argument("--selected", required=True, type=Path)
     image = commands.add_parser("image-inputs", help="Print an image row's inputs, or nothing without base digests.")
@@ -170,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "build-inputs":
             _write(build_inputs(json.loads(args.train.read_text()), json.loads(args.source_inputs.read_text())))
+        elif args.command == "versions":
+            _write(versions(json.loads(args.train.read_text())))
         elif args.command == "image-inputs":
             row = json.loads(args.image_row)
             if not isinstance(row, dict):

@@ -1,0 +1,56 @@
+{
+  "description": "One release train and the SHA-256 of the canonical build inputs a row of the target units is keyed and recorded with. Copied verbatim between rapidsai/shared-actions (tests/fixtures, row_key_inputs.py) and rapidsai/release-scripts (tests/fixtures, release_platform/s3_reuse.py): both must compute the same digest, so a reusable build record matches the build inputs reuse discovery expects.",
+  "cases": [
+    {
+      "target_units": ["conda:kvikio"],
+      "build_inputs_sha256": "17523bc4a67f6b1adf1e3104384aa2323e762377d1cf74dbc3342614067741b4"
+    },
+    {
+      "target_units": ["conda:kvikio", "wheel:kvikio"],
+      "build_inputs_sha256": "17523bc4a67f6b1adf1e3104384aa2323e762377d1cf74dbc3342614067741b4"
+    },
+    {
+      "target_units": ["wheel:ucxx"],
+      "build_inputs_sha256": "8258d185126ae8b629e3a57eb13040c6ffb10909086a49af2bff88f681c6c31c"
+    }
+  ],
+  "train": {
+    "release_version": "26.12",
+    "version_contract": {
+      "source_tag": "v26.12.00",
+      "package_versions": {"conda": "26.12.00", "wheel": "26.12.0"},
+      "unit_package_versions": {"conda:ucxx": "0.53", "wheel:ucxx": "0.53"}
+    },
+    "input_receipts": {
+      "locks": {"path": "locks/index.json", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+      "variants": {"path": "variants/collection.json", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+    },
+    "candidate_build_policy": {"sccache": false},
+    "build_implementation_repositories": {
+      "gha-tools": "rapidsai/gha-tools",
+      "shared-actions": "rapidsai/shared-actions",
+      "shared-workflows": "rapidsai/shared-workflows"
+    },
+    "build_tool_revisions": {
+      "dependency-file-generator": "3333333333333333333333333333333333333333",
+      "rapids-build-backend": "4444444444444444444444444444444444444444",
+      "rapids-cmake": "5555555555555555555555555555555555555555"
+    },
+    "rapids_metadata_revision": "6666666666666666666666666666666666666666",
+    "source_revisions": {
+      "kvikio": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ucxx": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "github_repositories": {
+      "kvikio": "rapidsai/kvikio",
+      "ucxx": "rapidsai/ucxx"
+    },
+    "release_units": [
+      {"id": "source:kvikio", "repository": "kvikio", "artifact_family": "source", "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dependencies": []},
+      {"id": "source:ucxx", "repository": "ucxx", "artifact_family": "source", "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "dependencies": []},
+      {"id": "conda:kvikio", "repository": "kvikio", "artifact_family": "conda", "version_profile": "conda", "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dependencies": ["source:kvikio"]},
+      {"id": "wheel:kvikio", "repository": "kvikio", "artifact_family": "wheel", "version_profile": "wheel", "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dependencies": ["source:kvikio"]},
+      {"id": "wheel:ucxx", "repository": "ucxx", "artifact_family": "wheel", "version_profile": "wheel", "source_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "dependencies": ["source:ucxx", "wheel:kvikio"]}
+    ]
+  }
+}

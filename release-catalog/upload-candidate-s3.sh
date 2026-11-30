@@ -160,9 +160,18 @@ if ! jq -eS --argjson expected "${expected_source_inputs}" '. == $expected' "${R
   echo "RELEASE_CANDIDATE_SOURCE_INPUTS does not match the frozen source and build-tool dependencies" >&2
   exit 1
 fi
-candidate_build_inputs="$(jq -ceS --argjson repositories "${build_implementation_repositories}" --argjson source_inputs "${expected_source_inputs}" '
+# The versions the row was stamped with, as dependency setup put them in its
+# build inputs from this train (row_key_inputs.py). Reuse discovery compares
+# them, so a train that changes only versions never reuses old packages.
+expected_versions="$(python3 "${script_directory}/../release-candidate-dependencies/row_key_inputs.py" versions \
+  --train "${train_path}")" || {
+  echo "the release train has no valid versions for candidate build inputs" >&2
+  exit 1
+}
+candidate_build_inputs="$(jq -ceS --argjson repositories "${build_implementation_repositories}" --argjson source_inputs "${expected_source_inputs}" --argjson versions "${expected_versions}" '
   if .schema_version != 1
-     or ((keys - ["schema_version", "train_inputs", "build_policy", "build_implementation_repositories", "source_inputs", "ci_image_preflight"]) | length != 0)
+     or ((keys - ["schema_version", "train_inputs", "build_policy", "build_implementation_repositories", "source_inputs", "versions", "ci_image_preflight"]) | length != 0)
+     or (.versions != $versions)
      or ((.train_inputs | type) != "object")
      or ((.train_inputs.lock_receipt_sha256 | type) != "string")
      or ((.train_inputs.lock_receipt_sha256 | test("^[0-9a-f]{64}$")) | not)
@@ -198,7 +207,8 @@ candidate_build_inputs="$(jq -ceS --argjson repositories "${build_implementation
     },
     build_policy: {sccache: .build_policy.sccache},
     build_implementation_repositories: .build_implementation_repositories,
-    source_inputs: .source_inputs
+    source_inputs: .source_inputs,
+    versions: .versions
   } + (if has("ci_image_preflight") then {ci_image_preflight: .ci_image_preflight} else {} end)
   end
 ' "${RELEASE_CANDIDATE_BUILD_INPUTS}")" || {

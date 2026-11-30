@@ -1076,3 +1076,10 @@ def test_the_action_refuses_no_manifest_two_manifests_or_a_missing_file(tmp_path
     # The plan never started, so nothing was decided or bound.
     assert not recorded.exists()  # noqa: S101
     assert not (tmp_path / "github-output").exists()  # noqa: S101
+
+
+def test_a_version_only_change_is_named_as_such():
+    # Alpha to final on the same commits: the operator sees why every row rebuilds.
+    previous = {"build_inputs": {"versions": {"release_version": "26.12", "package_versions": {"conda": "26.12.00"}}}}
+    current = {"build_inputs": {"versions": {"release_version": "26.12", "package_versions": {"conda": "26.12.01"}}}}
+    assert reuse_plan._cause(current, previous) == "package versions changed"  # noqa: S101

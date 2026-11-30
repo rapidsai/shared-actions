@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -45,6 +46,17 @@ TRAIN = {
     },
     "candidate_build_policy": {"sccache": True},
     "build_implementation_repositories": REPOSITORIES,
+    "release_version": "26.12",
+    "version_contract": {
+        "source_tag": "v26.12.00",
+        "package_versions": {"conda": "26.12.00", "wheel": "26.12.0"},
+        "unit_package_versions": {"conda:ucxx": "0.53", "wheel:ucxx": "0.53"},
+    },
+}
+VERSIONS = {
+    "release_version": "26.12",
+    "package_versions": {"conda": "26.12.00", "wheel": "26.12.0"},
+    "unit_package_versions": {"conda:ucxx": "0.53", "wheel:ucxx": "0.53"},
 }
 SOURCE_INPUTS = {"schema_version": 1, "sources": {"kvikio": "a" * 40}, "build_tools": {"rapids-cmake": "b" * 40}}
 
@@ -86,7 +98,58 @@ def test_build_inputs_match_the_setup_jq_they_replace(train):
         json.dumps(train["candidate_build_policy"]["sccache"]),
         BUILD_INPUTS_JQ,
     )
-    assert inputs.build_inputs(train, SOURCE_INPUTS) == expected  # noqa: S101
+    # setup.sh's program predates the versions, which are tested on their own below.
+    found = inputs.build_inputs(train, SOURCE_INPUTS)
+    assert found.pop("versions") == VERSIONS  # noqa: S101
+    assert found == expected  # noqa: S101
+
+
+def test_build_inputs_hold_the_versions_setup_gives_the_build():
+    # setup.sh exports exactly these to the row (RAPIDS_RELEASE_CANDIDATE_VERSION and _UNIT_VERSIONS), and the row's
+    # own unit version (RAPIDS_RELEASE_CANDIDATE_UNIT_VERSION) is selected from them. The contract's source tag is not
+    # given to the build, so it is not keyed.
+    assert inputs.build_inputs(TRAIN, SOURCE_INPUTS)["versions"] == VERSIONS  # noqa: S101
+    # A train with no contract builds only units without a frozen version, as setup allows.
+    bare = {key: value for key, value in TRAIN.items() if key != "version_contract"}
+    assert inputs.build_inputs(bare, SOURCE_INPUTS)["versions"] == {  # noqa: S101
+        "release_version": "26.12",
+        "package_versions": {},
+        "unit_package_versions": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Alpha to final on the same commits changes only the versions the packages are stamped with.
+        {"package_versions": {"conda": "26.12.01", "wheel": "26.12.1"}},
+        {"unit_package_versions": {"conda:ucxx": "0.54", "wheel:ucxx": "0.53"}},
+        {"unit_package_versions": {"conda:ucxx": "0.53", "wheel:ucxx": "0.53", "wheel:kvikio": "26.12.1"}},
+    ],
+)
+def test_a_version_only_change_changes_the_build_inputs(change):
+    changed = {**TRAIN, "version_contract": {**TRAIN["version_contract"], **change}}
+    assert inputs.build_inputs(changed, SOURCE_INPUTS) != inputs.build_inputs(TRAIN, SOURCE_INPUTS)  # noqa: S101
+    assert inputs.build_inputs({**TRAIN, "release_version": "27.02"}, SOURCE_INPUTS) != inputs.build_inputs(  # noqa: S101
+        TRAIN, SOURCE_INPUTS
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"release_version": None},
+        {"release_version": "26.12.00"},
+        {"version_contract": []},
+        {"version_contract": {"package_versions": []}},
+        {"version_contract": {"package_versions": {"conda": ""}}},
+        {"version_contract": {"unit_package_versions": {"conda:ucxx": 53}}},
+    ],
+)
+def test_build_inputs_reject_versions_setup_rejects(change):
+    train = {key: value for key, value in {**TRAIN, **change}.items() if value is not None}
+    with pytest.raises(ValueError, match=r"version"):
+        inputs.build_inputs(train, SOURCE_INPUTS)
 
 
 @pytest.mark.parametrize(
@@ -160,6 +223,8 @@ def test_cli_writes_both_documents(tmp_path):
             inputs.build_inputs(TRAIN, SOURCE_INPUTS),
         ),
         (["upstream", "--selected", str(tmp_path / "selected.json")], inputs.upstream_document(SELECTED)),
+        # The uploader checks a row's recorded versions against these.
+        (["versions", "--train", str(tmp_path / "train.json")], VERSIONS),
     ):
         result = subprocess.run(  # noqa: S603
             [sys.executable, str(_SCRIPT), *arguments], capture_output=True, text=True, check=False
@@ -277,3 +342,36 @@ def test_cli_prints_image_inputs_or_nothing(tmp_path, train, expected):
     assert (json.loads(result.stdout) if expected else result.stdout) == (  # noqa: S101
         inputs.image_inputs(train, IMAGE_ROW) if expected else ""
     )
+
+
+SHARED_FIXTURE = Path(__file__).parent / "fixtures" / "reuse-build-inputs-v1.json"
+
+
+@pytest.mark.parametrize(
+    "case", json.loads(SHARED_FIXTURE.read_text())["cases"], ids=lambda case: "+".join(case["target_units"])
+)
+def test_build_inputs_match_the_release_scripts_reuse_digest(tmp_path, case):
+    # release-scripts' s3_reuse.py recomputes these build inputs to find reusable build records; its test suite holds a
+    # verbatim copy of this fixture, so both repositories pin the same digest for the same train and units.
+    if shutil.which("jq") is None:
+        pytest.skip("jq is not installed")
+    train = json.loads(SHARED_FIXTURE.read_text())["train"]
+    (tmp_path / "train.json").write_text(json.dumps(train))
+    arguments = []
+    for unit in case["target_units"]:
+        arguments += ["--target-unit", unit]
+    subprocess.run(  # noqa: S603
+        [
+            shutil.which("bash") or "bash",
+            str(_DIRECTORY / "write-source-inputs.sh"),
+            "--train",
+            str(tmp_path / "train.json"),
+            "--output",
+            str(tmp_path / "source-inputs.json"),
+            *arguments,
+        ],
+        check=True,
+    )
+    found = inputs.build_inputs(train, json.loads((tmp_path / "source-inputs.json").read_text()))
+    canonical = json.dumps(found, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert hashlib.sha256(canonical).hexdigest() == case["build_inputs_sha256"]  # noqa: S101

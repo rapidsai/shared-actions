@@ -9,6 +9,10 @@ boto3, so this keeps the CLI and overlaps the calls.
 Every location is checked before anything is fetched. Each package lands under a temporary name and is renamed into
 place only once its bytes match the catalog sha256, so the channel and wheelhouse never hold an unverified file. All
 downloads finish before any failure is reported, and the report names every failed package.
+
+A failed fetch is retried (ATTEMPTS in all, with a short backoff): release run 46564508553's cuvs java-build row lost
+one download with no error text and passed on rerun. Bytes that do not match the catalog are never retried, and a
+fetch that fails every attempt still fails the row.
 """
 
 from __future__ import annotations
@@ -19,8 +23,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess  # nosec B404 - the AWS CLI with fixed arguments
 import sys
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -30,6 +36,8 @@ from typing import Any
 from extract_maven_repository import extract_repository
 
 WORKERS = 8
+ATTEMPTS = 3
+BACKOFF_SECONDS = 5
 _ARTIFACT_KEY = re.compile(r"artifacts/[^/]+/[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _CONDA_PLATFORMS = {"linux-64", "linux-aarch64", "noarch"}
@@ -104,15 +112,40 @@ def plan(
     return list(downloads.values())
 
 
-def download_all(downloads: list[Download], *, fetch: Callable[[str, Path], None], workers: int = WORKERS) -> None:
+def download_all(
+    downloads: list[Download],
+    *,
+    fetch: Callable[[str, Path], None],
+    workers: int = WORKERS,
+    attempts: int = ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
     """Fetch and verify every download, ``workers`` at a time; raise naming each one that failed."""
+
+    def try_fetch(download: Download, partial: Path) -> DownloadError | None:
+        try:
+            fetch(download.source, partial)
+        except DownloadError as error:
+            return error
+        return None
+
+    def fetch_with_retries(download: Download, partial: Path) -> None:
+        for attempt in range(1, attempts + 1):
+            error = try_fetch(download, partial)
+            if error is None:
+                return
+            if attempt == attempts:
+                raise DownloadError(f"{download.source} failed {attempts} attempts; last: {error}") from error
+            print(f"retrying {download.source} after attempt {attempt} of {attempts}: {error}", flush=True)
+            partial.unlink(missing_ok=True)
+            sleep(BACKOFF_SECONDS * attempt)
 
     def one(download: Download) -> tuple[bool, str]:
         """(verified, log line or failure); a failure is returned so every download finishes before any is reported."""
         partial = download.destination.with_name(f".{download.destination.name}.partial")
         try:
             download.destination.parent.mkdir(parents=True, exist_ok=True)
-            fetch(download.source, partial)
+            fetch_with_retries(download, partial)
             if _sha256(partial) != download.sha256:
                 return False, f"downloaded {download.source} does not match its catalog sha256 {download.sha256}"
             os.replace(partial, download.destination)
@@ -157,7 +190,21 @@ def _aws_fetch(source: str, target: Path) -> None:
         check=False,
     )
     if result.returncode != 0:
-        raise DownloadError(f"unable to download {source}: {result.stderr.strip()}")
+        raise DownloadError(f"unable to download {source}: {_cli_failure(result)}")
+
+
+def _cli_failure(result: Any) -> str:
+    """The CLI's exit code (and the signal that killed it) with whatever it printed, so a failure says why."""
+    code = f"exit code {result.returncode}"
+    if result.returncode < 0:
+        number = -result.returncode
+        try:
+            name = signal.Signals(number).name
+        except ValueError:
+            name = ""
+        code += f" (killed by signal {number}{' ' + name if name else ''})"
+    output = [f"{stream}: {text.strip()}" for stream, text in (("stdout", result.stdout), ("stderr", result.stderr))]
+    return "; ".join([code, *(line for line in output if not line.endswith(": "))])
 
 
 def main(argv: list[str] | None = None) -> int:

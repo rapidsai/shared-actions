@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import sys
 import tarfile
 import threading
@@ -99,7 +100,9 @@ def test_every_failure_is_reported_and_no_unverified_file_is_left(tmp_path):
     objects = {f"{_KEY}/{good['path']}": b"good", f"{_KEY}/{tampered['path']}": b"other bytes"}
 
     with pytest.raises(DownloadError) as raised:
-        download_all(_plan(tmp_path, [good, tampered, missing]), fetch=_store(objects), workers=3)
+        download_all(
+            _plan(tmp_path, [good, tampered, missing]), fetch=_store(objects), workers=3, sleep=lambda _seconds: None
+        )
 
     message = str(raised.value)
     assert "tampered-1.0-h0.conda does not match its catalog sha256" in message
@@ -164,6 +167,7 @@ def test_cli_reports_failures_and_exits_1(tmp_path, monkeypatch, capsys):
     selected = tmp_path / "selected.json"
     selected.write_text(json.dumps([_selection("linux-64/a-1.0-h0.conda")]))
     monkeypatch.setattr(download_upstream, "_aws_fetch", _store({}))
+    monkeypatch.setattr(download_upstream, "BACKOFF_SECONDS", 0)
 
     status = download_upstream.main(
         [
@@ -211,3 +215,74 @@ def test_setup_downloads_through_the_concurrent_helper():
         assert argument in arguments
     assert "verify_download" not in setup
     assert "while IFS= read -r selection; do" not in setup
+
+
+def _flaky(objects: dict[str, bytes], failures: int):
+    """A store whose every key fails ``failures`` times before it serves the bytes; records each call."""
+    calls: list[str] = []
+
+    def fetch(source: str, target: Path) -> None:
+        calls.append(source)
+        if calls.count(source) <= failures:
+            raise DownloadError(f"unable to download {source}: exit code 1")
+        _store(objects)(source, target)
+
+    return fetch, calls
+
+
+def test_a_failed_download_is_retried_and_still_verified(tmp_path, capsys):
+    # libcuvs-static failed to download on cuvs java-build (release run 46564508553, job 142382521940) with no
+    # error text, and the rerun of that row passed: a transient failure needs a retry, not a failed release.
+    selection = _selection("linux-64/a-1.0-h0.conda", b"bytes")
+    fetch, calls = _flaky({f"{_KEY}/{selection['path']}": b"bytes"}, failures=2)
+
+    download_all(_plan(tmp_path, [selection]), fetch=fetch, workers=1, sleep=lambda _seconds: None)
+
+    assert len(calls) == 3
+    assert (tmp_path / "channel" / "linux-64" / "a-1.0-h0.conda").read_bytes() == b"bytes"
+    output = capsys.readouterr().out
+    assert output.count("retrying") == 2
+    assert "verified s3://candidates/" in output
+
+
+def test_retries_end_in_a_failure_naming_every_attempt(tmp_path):
+    selection = _selection("linux-64/a-1.0-h0.conda", b"bytes")
+    fetch, calls = _flaky({f"{_KEY}/{selection['path']}": b"bytes"}, failures=99)
+
+    with pytest.raises(DownloadError, match=r"failed 3 attempts.*exit code 1"):
+        download_all(_plan(tmp_path, [selection]), fetch=fetch, workers=1, attempts=3, sleep=lambda _seconds: None)
+
+    assert len(calls) == 3
+    assert list((tmp_path / "channel" / "linux-64").iterdir()) == []
+
+
+def test_bytes_that_do_not_match_the_catalog_are_never_retried(tmp_path):
+    # Wrong bytes are not transient; fetching them again only hides a store that serves something else.
+    selection = _selection("linux-64/a-1.0-h0.conda", b"catalog bytes")
+    fetch, calls = _flaky({f"{_KEY}/{selection['path']}": b"other bytes"}, failures=0)
+
+    with pytest.raises(DownloadError, match="does not match its catalog sha256"):
+        download_all(_plan(tmp_path, [selection]), fetch=fetch, workers=1, sleep=lambda _seconds: None)
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected"),
+    [
+        (-9, "", "", "exit code -9 (killed by signal 9 SIGKILL)"),
+        (1, "", "", "exit code 1"),
+        (1, "download failed: throttled", "", "stdout: download failed: throttled"),
+        (255, "", "An error occurred (SlowDown)", "stderr: An error occurred (SlowDown)"),
+    ],
+)
+def test_a_cli_failure_reports_its_exit_code_and_output(tmp_path, monkeypatch, returncode, stdout, stderr, expected):
+    # The failure in job 142382521940 printed only "unable to download <key>:", hiding why the CLI stopped.
+    monkeypatch.setattr(
+        download_upstream.subprocess,
+        "run",
+        lambda *_args, **_options: SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr),
+    )
+
+    with pytest.raises(DownloadError, match=re.escape(expected)):
+        download_upstream._aws_fetch("s3://candidates/key", tmp_path / "target")

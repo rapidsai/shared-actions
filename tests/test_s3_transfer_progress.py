@@ -28,8 +28,9 @@ def transfers(script):
 
 
 def test_release_actions_have_s3_transfers_to_check():
-    # Guards against the glob silently matching nothing.
-    assert sum(len(transfers(script)) for script in RELEASE_ACTIONS) >= 20
+    # Guards against the glob silently matching nothing. Dependency setup's three package downloads moved to
+    # download_upstream.py, whose own test checks its command.
+    assert sum(len(transfers(script)) for script in RELEASE_ACTIONS) >= 15
 
 
 @pytest.mark.parametrize("script", RELEASE_ACTIONS, ids=lambda path: str(path.relative_to(ROOT)))

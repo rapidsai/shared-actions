@@ -453,68 +453,22 @@ if [[ "$(jq 'length' "${selected}")" -eq 0 ]]; then
   echo "no upstream candidate package dependencies declared for ${target_unit}"
 fi
 
-verify_download() {
-  local selection="$1"
-  local downloaded_path="$2"
-  local artifact_path sha256
-  artifact_path="$(jq -r '.path' <<<"${selection}")"
-  # The key records the catalog digest, so the bytes must be exactly those.
-  sha256="$(jq -r '.sha256' <<<"${selection}")"
-  if [[ "$(sha256sum "${downloaded_path}" | awk '{print $1}')" != "${sha256}" ]]; then
-    echo "downloaded ${artifact_path} does not match its catalog sha256 ${sha256}" >&2
-    exit 1
-  fi
-}
-
-while IFS= read -r selection; do
-  artifact_key="$(jq -r '.artifact_key // empty' <<<"${selection}")"
-  artifact_path="$(jq -r '.path' <<<"${selection}")"
-  if [[ -z "${artifact_key}" || ! "${artifact_key}" =~ ^artifacts/[^/]+/[0-9a-f]{64}$ || "${artifact_path}" == /* || "${artifact_path}" == *".."* ]]; then
-    echo "candidate catalog contains an unsafe dependency location" >&2
-    exit 1
-  fi
-  # Canonical candidate storage preserves the producer's bundle-relative
-  # layout without tying dependency retrieval to a GitHub run attempt.
-  source="s3://${RELEASE_CANDIDATE_BUCKET}/${artifact_key}/${artifact_path}"
-  case "${artifact_path}" in
-    *.conda|*.tar.bz2)
-      if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" != "true" ]]; then
-        echo "train declares a Conda dependency but prepare-conda-channel is false" >&2
-        exit 1
-      fi
-      platform="$(jq -r '.package.platform // ""' <<<"${selection}")"
-      case "${platform}" in
-        linux-64|linux-aarch64|noarch) destination="${channel}/${platform}" ;;
-        *) echo "candidate Conda package has unsupported platform: ${platform}" >&2; exit 1 ;;
-      esac
-      aws s3 cp --no-progress "${source}" "${destination}/$(basename "${artifact_path}")"
-      verify_download "${selection}" "${destination}/$(basename "${artifact_path}")"
-      ;;
-    *.whl)
-      # upstream_selection.py already kept only wheels this row can install.
-      aws s3 cp --no-progress "${source}" "${wheelhouse}/$(basename "${artifact_path}")"
-      verify_download "${selection}" "${wheelhouse}/$(basename "${artifact_path}")"
-      ;;
-    *.tar.gz)
-      if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" \
-        && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
-        && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" ]]; then
-        echo "candidate archive dependency is unsupported for ${RELEASE_CANDIDATE_ARTIFACT_FAMILY}: ${artifact_path}" >&2
-        exit 1
-      fi
-      archive_discriminator="$(printf '%s' "${artifact_key}/${artifact_path}" | sha256sum | cut -c1-16)"
-      archive_path="${workspace}/${archive_discriminator}-$(basename "${artifact_path}")"
-      aws s3 cp --no-progress "${source}" "${archive_path}"
-      verify_download "${selection}" "${archive_path}"
-      if [[ "$(jq -r '.package.ecosystem' <<<"${selection}")" == "maven" ]]; then
-        maven_repository="${workspace}/maven-repository"
-        python3 "${script_directory}/extract_maven_repository.py" \
-          --archive "${archive_path}" --destination "${maven_repository}"
-      fi
-      ;;
-    *) echo "candidate catalog has unsupported package type: ${artifact_path}" >&2; exit 1 ;;
-  esac
-done < <(jq -c '.[]' "${selected}")
+# Canonical candidate storage preserves the producer's bundle-relative layout
+# without tying dependency retrieval to a GitHub run attempt. The helper checks
+# every location first, then fetches several packages at a time, and places each
+# only once its bytes match the catalog sha256.
+if jq -e 'any(.[]; (.path | endswith(".tar.gz")) and .package.ecosystem == "maven")' "${selected}" >/dev/null; then
+  maven_repository="${workspace}/maven-repository"
+fi
+python3 "${script_directory}/download_upstream.py" \
+  --selected "${selected}" \
+  --bucket "${RELEASE_CANDIDATE_BUCKET}" \
+  --channel "${channel}" \
+  --wheelhouse "${wheelhouse}" \
+  --workspace "${workspace}" \
+  --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+  --prepare-conda-channel "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" \
+  ${maven_repository:+--maven-repository "${maven_repository}"}
 
 # The uploader uses this lock as part of the repository build-input digest. It
 # records only the exact upstream package bytes materialized for this matrix

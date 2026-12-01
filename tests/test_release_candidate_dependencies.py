@@ -1044,49 +1044,10 @@ def test_candidate_setup_selects_upstream_packages_with_the_shared_module():
     for argument in ('--arch "${RELEASE_CANDIDATE_ARCH}"', '--cuda-major "${cuda_major}"', "--python-version"):
         if argument not in arguments:
             pytest.fail(f"upstream selection is missing {argument}")
-    # The module already dropped wheels the row can't install; setup must not filter them a second way.
-    wheel_branch = setup.split("    *.whl)\n", maxsplit=1)[1].split("\n      ;;\n", maxsplit=1)[0]
-    if "select_wheel.py" in wheel_branch:
+    # The module already dropped wheels the row can't install; downloads must not filter them a second way.
+    downloader = (Path(__file__).parents[1] / "release-candidate-dependencies" / "download_upstream.py").read_text()
+    if "select_wheel" in downloader:
         pytest.fail("wheel downloads must not be filtered again outside upstream_selection.py")
-
-
-def _verify_download(tmp_path, content, catalog_sha256):
-    function = _SETUP.read_text().split("verify_download() {\n", maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
-    downloaded = tmp_path / "logger-1.0-h0.conda"
-    downloaded.write_bytes(content)
-    selection = {
-        "artifact_key": "artifacts/logger/" + "1" * 64,
-        "path": "linux-64/logger-1.0-h0.conda",
-        "release_catalog_key": "conda:logger",
-        "source": {"repository": "rapidsai/logger", "sha": "a" * 40},
-        "producer_build_input_digest": "2" * 64,
-        "package": {"name": "logger"},
-        "sha256": catalog_sha256,
-    }
-    script = "set -euo pipefail\nverify_download() {\n" + function + '\n}\nverify_download "$1" "$2"\necho verified\n'
-    return subprocess.run(  # noqa: S603
-        ["/bin/bash", "-c", script, "test", json.dumps(selection), str(downloaded)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-def test_downloaded_upstream_bytes_must_match_the_catalog_digest(tmp_path):
-    content = b"conda package bytes"
-    digest = hashlib.sha256(content).hexdigest()
-
-    (tmp_path / "good").mkdir()
-    result = _verify_download(tmp_path / "good", content, digest)
-    if result.returncode != 0 or result.stdout.strip() != "verified":
-        pytest.fail(result.stderr)
-
-    (tmp_path / "tampered").mkdir()
-    result = _verify_download(tmp_path / "tampered", b"other bytes", digest)
-    if result.returncode == 0 or "does not match its catalog sha256" not in result.stderr:
-        pytest.fail(f"a download that differs from its catalog digest must fail: {result.stderr}")
-    if "verified" in result.stdout:
-        pytest.fail("setup must stop at a rejected download")
 
 
 def test_recipe_patcher_adds_lock_metapackages_to_root_and_outputs():

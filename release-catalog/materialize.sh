@@ -305,17 +305,61 @@ describe_wheel_requires() {
     | jq -Rsc 'split("\n") | map(select(length > 0)) | unique'
 }
 
-describe_conda_requires() {
+# The info/index.json of a Conda package describe_conda_package already accepted.
+conda_index_json() {
   local package_path="$1"
-  local index_json info_member
+  local info_member
   case "${package_path}" in
     *.conda)
       info_member="$(unzip -Z1 "${package_path}" | awk '/^info-.*\.tar\.zst$/')"
-      index_json="$(unzip -p "${package_path}" "${info_member}" | zstd -dc | tar -xOf - info/index.json)"
+      unzip -p "${package_path}" "${info_member}" | zstd -dc | tar -xOf - info/index.json
       ;;
-    *) index_json="$(tar -xOjf "${package_path}" info/index.json)" ;;
+    *) tar -xOjf "${package_path}" info/index.json ;;
   esac
-  jq -c '[.depends[]? | select(type == "string") | split(" ")[0] | select(length > 0)] | unique' <<<"${index_json}"
+}
+
+describe_conda_requires() {
+  conda_index_json "$1" \
+    | jq -c '[.depends[]? | select(type == "string") | split(" ")[0] | select(length > 0)] | unique'
+}
+
+# A Conda package built once per CUDA major can lack a cuda-version dependency
+# of its own: libcudf_kafka drops libcudf's cuda-version run export but is
+# exact-pinned ("name version build") to the libcudf its job built. It takes
+# the CUDA major of the packages from this job it is exact-pinned to, read from
+# both packages' own metadata, so a row of another CUDA major does not select
+# it. A package exact-pinned to more than one CUDA major is an error. One with
+# no such pin keeps no CUDA major and stays usable by every row (rapids-logger).
+inherit_exact_pin_cuda_major() {
+  local prepared="$1"
+  local majors descriptor relative_path inherited
+  local updated='[]'
+  majors="$(jq -c '
+    [.[] | select(.package.ecosystem == "conda" and (.package.cuda_major // "") != "")
+      | {key: "\(.package.name) \(.package.version) \(.package.build)", value: .package.cuda_major}]
+    | from_entries
+  ' <<<"${prepared}")"
+  while IFS= read -r descriptor; do
+    if jq -e '.package.ecosystem == "conda" and has("requires") and (.package | has("cuda_major") | not)' \
+      <<<"${descriptor}" >/dev/null; then
+      relative_path="$(jq -r '.path' <<<"${descriptor}")"
+      inherited="$(conda_index_json "${artifact_directory}/${relative_path}" | jq -r --argjson majors "${majors}" '
+        [.depends[]? | select(type == "string") | split(" ")
+          | select(length == 3 and (.[1] | test("^[0-9A-Za-z._+]+$")))
+          | join(" ") | $majors[.] // empty]
+        | unique | join(", ")
+      ')"
+      if [[ "${inherited}" == *,* ]]; then
+        release_catalog_error "${relative_path} is exact-pinned to packages of more than one CUDA major: ${inherited}"
+        return 1
+      fi
+      if [[ -n "${inherited}" ]]; then
+        descriptor="$(jq -c --arg cuda_major "${inherited}" '.package.cuda_major = $cuda_major' <<<"${descriptor}")"
+      fi
+    fi
+    updated="$(jq -cn --argjson current "${updated}" --argjson descriptor "${descriptor}" '$current + [$descriptor]')"
+  done < <(jq -c '.[]' <<<"${prepared}")
+  printf '%s\n' "${updated}"
 }
 
 prepare_artifacts() {
@@ -446,7 +490,7 @@ prepare_artifacts() {
     release_catalog_error "artifact-directory contains no detectable Conda, wheel, or Maven JAR artifacts; explicitly selected artifacts require package_identity_file when their identity cannot be parsed"
     exit 1
   fi
-  printf '%s\n' "${prepared_artifacts}"
+  inherit_exact_pin_cuda_major "${prepared_artifacts}"
 }
 
 # From here onward, every descriptor has an exact path and either extracted

@@ -165,3 +165,55 @@ if "${repository_root}/release-catalog/materialize.sh" 2>"${temporary_directory}
 fi
 grep -F 'wheel must contain exactly one .dist-info/METADATA file: invalid.whl' \
   "${temporary_directory}/invalid-wheel-error" >/dev/null
+
+# A .conda package in <directory>/<subdir> whose info/index.json is <index_json>.
+write_conda_package() {
+  local directory="$1" index_json="$2"
+  local staging name version build subdir
+  staging="$(mktemp -d "${temporary_directory}/staging.XXXXXX")"
+  mkdir -p "${staging}/info"
+  printf '%s\n' "${index_json}" >"${staging}/info/index.json"
+  name="$(jq -r .name <<<"${index_json}")"
+  version="$(jq -r .version <<<"${index_json}")"
+  build="$(jq -r .build <<<"${index_json}")"
+  subdir="$(jq -r .subdir <<<"${index_json}")"
+  mkdir -p "${directory}/${subdir}"
+  tar -cf "${staging}/info.tar" -C "${staging}" info/index.json
+  zstd -q -f "${staging}/info.tar" -o "${staging}/info-${name}.tar.zst"
+  (cd "${staging}" && zip -q "${directory}/${subdir}/${name}-${version}-${build}.conda" "info-${name}.tar.zst")
+}
+
+# libcudf_kafka drops libcudf's cuda-version run export, so it has no cuda-version dependency of its own, yet the
+# CUDA 12 and 13 jobs each build one, exact-pinned to their libcudf. Without a CUDA major, every CUDA 13 row of
+# release run 46544503981 downloaded the CUDA 12 build too and keyed its reuse on those bytes.
+inherit_directory="${temporary_directory}/inherit"
+write_conda_package "${inherit_directory}" \
+  '{"name": "libcudf", "version": "26.12.00", "build": "cuda13_1_abc", "subdir": "linux-64", "depends": ["cuda-version >=13,<14", "librmm >=26.12"]}'
+write_conda_package "${inherit_directory}" \
+  '{"name": "libcudf_kafka", "version": "26.12.00", "build": "cuda13_1_abc", "subdir": "linux-64", "depends": ["libcudf 26.12.00 cuda13_1_abc", "librdkafka >=2.10"]}'
+write_conda_package "${inherit_directory}" \
+  '{"name": "rapids-logger", "version": "0.3.0", "build": "h0", "subdir": "linux-64", "depends": ["libgcc >=14", "libcudf >=26.12"]}'
+RELEASE_ARTIFACT_DIRECTORY="${inherit_directory}"
+export RELEASE_ARTIFACT_DIRECTORY
+"${repository_root}/release-catalog/materialize.sh"
+jq -e '
+  ([.entries[] | {key: .package.name, value: (.package.cuda_major // null)}] | from_entries)
+    == {libcudf: "13", libcudf_kafka: "13", "rapids-logger": null}
+' "${inherit_directory}/release-catalog-entries.json" >/dev/null
+
+# A package exact-pinned to packages of two CUDA majors has no single one to take; that is an error, not a guess.
+conflict_directory="${temporary_directory}/inherit-conflict"
+write_conda_package "${conflict_directory}" \
+  '{"name": "liba", "version": "1", "build": "cuda12_0", "subdir": "linux-64", "depends": ["cuda-version >=12,<13"]}'
+write_conda_package "${conflict_directory}" \
+  '{"name": "libb", "version": "1", "build": "cuda13_0", "subdir": "linux-64", "depends": ["cuda-version >=13,<14"]}'
+write_conda_package "${conflict_directory}" \
+  '{"name": "libc", "version": "1", "build": "h0", "subdir": "linux-64", "depends": ["liba 1 cuda12_0", "libb 1 cuda13_0"]}'
+RELEASE_ARTIFACT_DIRECTORY="${conflict_directory}"
+export RELEASE_ARTIFACT_DIRECTORY
+if "${repository_root}/release-catalog/materialize.sh" 2>"${temporary_directory}/inherit-conflict-error"; then
+  echo "materialize.sh unexpectedly accepted a package pinned to two CUDA majors" >&2
+  exit 1
+fi
+grep -F 'linux-64/libc-1-h0.conda is exact-pinned to packages of more than one CUDA major: 12, 13' \
+  "${temporary_directory}/inherit-conflict-error" >/dev/null

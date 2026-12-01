@@ -357,3 +357,93 @@ def test_cli_writes_the_selection(tmp_path):
     assert json.loads(result.stdout) == selection.select_upstream(  # noqa: S101
         TRAIN, RECORDS, target_unit="conda:kvikio", family="conda", arch="amd64", cuda_major="13", python_version="3.12"
     )
+
+
+def _trim_train(names):
+    units = [dict(unit, repository=unit["id"].split(":", 1)[1]) for unit in TRAIN["release_units"]]
+    return {"release_units": units, "dependency_graph": {"build_package_names": names}}
+
+
+def _trim_records(**requires):
+    """RECORDS whose entries carry requires, keyed by package name; a missing name gets []."""
+    records = json.loads(json.dumps(RECORDS))
+    for item in records:
+        for catalog_entry in item["entries"]:
+            catalog_entry["requires"] = requires.get(catalog_entry["package"]["name"].replace("-", "_"), [])
+    return records
+
+
+def _paths(train, records, target="conda:kvikio", arch="amd64", cuda_major="12"):
+    family = _family(target)
+    chosen = selection.select_upstream(
+        train, records, target_unit=target, family=family, arch=arch, cuda_major=cuda_major, python_version="3.12"
+    )
+    return sorted(item["path"] for item in chosen)
+
+
+def test_a_row_downloads_only_the_upstream_packages_its_build_reaches():
+    # A cugraph-gnn row of release run 46544503981 downloaded every package of every upstream unit, among them
+    # -tests, -examples and -bench packages no build installs; those were its eight slowest downloads. kvikio's
+    # build names logger-cu12 (normalized to logger); logger's package depends on logger-data, and logger-cu12's
+    # Conda package names nothing.
+    train = _trim_train({"kvikio": ["logger"], "logger": []})
+    records = _trim_records(logger=["logger-data", "__glibc"], logger_cu12=[])
+
+    assert _paths(train, records) == [  # noqa: S101
+        "linux-64/logger-1.0-h0.conda",
+        "linux-64/logger-cu12-1.0-h1.conda",
+        "noarch/logger-data-1.0-0.conda",
+    ]
+    # Nothing the build names: nothing to download.
+    assert _paths(_trim_train({"kvikio": [], "logger": []}), records) == []  # noqa: S101
+
+
+def test_wheel_names_match_without_their_cuda_suffix_or_spelling():
+    # The planner normalizes names (lower case, "_" as "-", no -cuNN suffix); wheel metadata says logger-cu12.
+    train = _trim_train({"kvikio": ["Logger_Data"]})
+    records = _trim_records(logger_data=["logger-cu12"])
+
+    assert _paths(train, records, target="wheel:kvikio") == [  # noqa: S101
+        "logger-1.0-py3-none-manylinux_2_28_x86_64.whl",
+        "logger_cu12-1.0-py3-none-manylinux_2_28_x86_64.whl",
+        "logger_data-1.0-py3-none-any.whl",
+    ]
+
+
+def test_without_the_metadata_every_upstream_package_is_kept():
+    # Trains planned before build_package_names, or catalogs written before requires, keep today's selection:
+    # dropping a package the row needs would fail its build, so the trim applies only when every input is known.
+    everything = _paths(TRAIN, RECORDS)
+    assert _paths(_trim_train({"kvikio": []}), RECORDS) == everything  # noqa: S101
+    assert _paths({**TRAIN, "dependency_graph": {}}, _trim_records()) == everything  # noqa: S101
+
+
+@pytest.mark.parametrize("target", ["docs:cudf", "maven:logger-java"])
+def test_docs_and_maven_rows_are_not_trimmed(target):
+    # Their builds install from dependencies.yaml environments and Maven archives that no recipe declares.
+    train = _trim_train({"cudf": [], "logger": []})
+    records = _trim_records()
+
+    assert _paths(train, records, target=target, cuda_major="13") == _paths(  # noqa: S101
+        TRAIN, RECORDS, target=target, cuda_major="13"
+    )
+
+
+def test_a_trimmed_row_needs_its_repository_in_the_graph():
+    with pytest.raises(ValueError, match="build_package_names has no entry for kvikio"):
+        _paths(_trim_train({"logger": []}), _trim_records())
+
+
+def test_the_trim_does_not_change_what_each_selected_item_records():
+    train = _trim_train({"kvikio": ["logger"]})
+    chosen = selection.select_upstream(
+        train,
+        _trim_records(),
+        target_unit="conda:kvikio",
+        family="conda",
+        arch="amd64",
+        cuda_major="12",
+        python_version="3.12",
+    )
+    assert chosen  # noqa: S101
+    assert all("requires" not in item for item in chosen)  # noqa: S101

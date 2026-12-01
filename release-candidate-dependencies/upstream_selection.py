@@ -6,6 +6,11 @@ Dependency setup and the reuse plan both call this, so they agree on exactly whi
 and compute the same reuse key from them (plans/per-row-reuse.md, 4b). It replaces the jq program setup.sh used,
 and also applies the wheel filter setup applied while downloading, so the result is the exact set the row installs.
 
+A conda or wheel row downloads only the packages its build reaches: the names the planner read from its
+repository's build declarations (the train's dependency_graph.build_package_names), then, through each package's own
+dependency names (the catalog's requires), everything those install. Without either input, every upstream package is
+kept, as before, because dropping one a build needs would fail it.
+
 Package metadata determines compatibility. A producing job's matrix only describes how the package was made:
 rapids-logger, for example, can be built in a CUDA 13 job but has no CUDA dependency and is valid for CUDA 12.
 """
@@ -24,6 +29,9 @@ from select_wheel import supports_arch, supports_python
 _CONDA_PLATFORMS = {"amd64": "linux-64", "x86_64": "linux-64", "arm64": "linux-aarch64", "aarch64": "linux-aarch64"}
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _CUDA_MAJOR = re.compile(r"[0-9]+\Z")
+_CUDA_SUFFIX = re.compile(r"-cu[0-9]+\Z")
+# Docs, container and Maven rows install from environments and archives no recipe or pyproject declares.
+_TRIMMED_FAMILIES = {"conda", "wheel"}
 
 
 def select_upstream(
@@ -80,6 +88,7 @@ def select_upstream(
                     "path": entry["path"],
                     "package": package,
                     "sha256": entry.get("sha256"),
+                    "requires": entry.get("requires"),
                 }
             )
 
@@ -114,7 +123,46 @@ def select_upstream(
         if not isinstance(item["sha256"], str) or _SHA256.fullmatch(item["sha256"]) is None:
             raise ValueError(f"catalog entry has no valid sha256: {item['release_catalog_key']} {item['path']}")
         selected.append(item)
+    if family in _TRIMMED_FAMILIES:
+        selected = _reachable(selected, _build_package_names(train, units, target_unit))
+    for item in selected:
+        del item["requires"]
     return selected
+
+
+def _build_package_names(train: dict[str, Any], units: dict[str, Any], target_unit: str) -> list[str] | None:
+    """What the target unit's build can install, or None for a train planned before the planner recorded it."""
+    names = (train.get("dependency_graph") or {}).get("build_package_names")
+    if names is None:
+        return None
+    repository = units.get(target_unit, {}).get("repository")
+    if repository not in names:
+        raise ValueError(f"the train's dependency_graph.build_package_names has no entry for {repository}")
+    return names[repository]
+
+
+def normalize_name(name: str) -> str:
+    """The planner's spelling of a package name: lower case, "_" as "-", without a -cuNN suffix."""
+    return _CUDA_SUFFIX.sub("", name.lower().replace("_", "-"))
+
+
+def _reachable(selected: list[dict[str, Any]], roots: list[str] | None) -> list[dict[str, Any]]:
+    """The selected packages the roots reach through each package's requires; all of them if anything is unknown."""
+    if roots is None or any(item["requires"] is None for item in selected):
+        return selected
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for item in selected:
+        by_name.setdefault(normalize_name(item["package"]["name"]), []).append(item)
+    reached: set[str] = set()
+    pending = [normalize_name(name) for name in roots]
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        for item in by_name.get(name, []):
+            pending.extend(normalize_name(dependency) for dependency in item["requires"])
+    return [item for item in selected if normalize_name(item["package"]["name"]) in reached]
 
 
 def family_dependencies(units: dict[str, Any], target_unit: str, family: str) -> set[str]:

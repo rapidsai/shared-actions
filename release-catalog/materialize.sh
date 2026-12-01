@@ -288,10 +288,40 @@ describe_conda_package() {
   fi
 }
 
+# The names of the packages a wheel or Conda package depends on, read from its
+# own metadata. A candidate row downloads only the upstream packages its build
+# reaches through these, so they must be the dependencies the installer will
+# actually resolve: Conda's index.json depends (including those run_exports
+# added), and a wheel's Requires-Dist except those only an extra installs.
+describe_wheel_requires() {
+  local wheel_path="$1"
+  local metadata_member
+  metadata_member="$(unzip -Z1 "${wheel_path}" | awk '/\.dist-info\/METADATA$/')"
+  unzip -p "${wheel_path}" "${metadata_member}" \
+    | awk 'tolower($0) ~ /^requires-dist:/ && $0 !~ /extra[[:space:]]*==/ {
+        sub(/^[^:]*:[[:space:]]*/, "")
+        if (match($0, /^[A-Za-z0-9][A-Za-z0-9._-]*/)) print tolower(substr($0, RSTART, RLENGTH))
+      }' \
+    | jq -Rsc 'split("\n") | map(select(length > 0)) | unique'
+}
+
+describe_conda_requires() {
+  local package_path="$1"
+  local index_json info_member
+  case "${package_path}" in
+    *.conda)
+      info_member="$(unzip -Z1 "${package_path}" | awk '/^info-.*\.tar\.zst$/')"
+      index_json="$(unzip -p "${package_path}" "${info_member}" | zstd -dc | tar -xOf - info/index.json)"
+      ;;
+    *) index_json="$(tar -xOjf "${package_path}" info/index.json)" ;;
+  esac
+  jq -c '[.depends[]? | select(type == "string") | split(" ")[0] | select(length > 0)] | unique' <<<"${index_json}"
+}
+
 prepare_artifacts() {
   local configured_artifacts="${RELEASE_ARTIFACTS:-}"
   local prepared_artifacts='[]'
-  local conda_package descriptor package primary_path primary_file identity_file
+  local conda_package descriptor package primary_path primary_file identity_file requires
 
   if [[ -z "${configured_artifacts}" ]]; then
     local -a detected_files=()
@@ -318,7 +348,15 @@ prepare_artifacts() {
           fi
           ;;
       esac
+      case "${primary_file}" in
+        *.whl) requires="$(describe_wheel_requires "${primary_file}")" ;;
+        *.jar) requires='' ;;
+        *) requires="$(describe_conda_requires "${primary_file}")" ;;
+      esac
       descriptor="$(jq -cn --arg path "${primary_path}" --argjson package "${package}" '{path: $path, package: $package}')"
+      if [[ -n "${requires}" ]]; then
+        descriptor="$(jq -c --argjson requires "${requires}" '. + {requires: $requires}' <<<"${descriptor}")"
+      fi
       prepared_artifacts="$(jq -cn --argjson current "${prepared_artifacts}" --argjson descriptor "${descriptor}" '$current + [$descriptor]')"
     done
   else
@@ -331,10 +369,15 @@ prepare_artifacts() {
         release_catalog_error "package identity must not be supplied inline: ${descriptor}"
         return 1
       fi
+      if jq -e 'has("requires")' <<<"${descriptor}" >/dev/null; then
+        release_catalog_error "package requirements are read from the package, never supplied inline: ${descriptor}"
+        return 1
+      fi
       primary_path="$(resolve_one_file path "$(jq -r '.path' <<<"${descriptor}")")"
       primary_file="${artifact_directory}/${primary_path}"
       identity_file="$(jq -r '.package_identity_file // empty' <<<"${descriptor}")"
       package=''
+      requires=''
 
       case "${primary_file}" in
         *.whl)
@@ -345,6 +388,7 @@ prepare_artifacts() {
           if ! package="$(describe_wheel_package "${primary_file}")"; then
             return 1
           fi
+          requires="$(describe_wheel_requires "${primary_file}")"
           ;;
         *.conda)
           if [[ -n "${identity_file}" ]]; then
@@ -354,6 +398,7 @@ prepare_artifacts() {
           if ! package="$(describe_conda_package "${primary_file}")"; then
             return 1
           fi
+          requires="$(describe_conda_requires "${primary_file}")"
           ;;
         *.jar)
           if package="$(describe_maven_jar_package "${primary_file}" 2>/dev/null)"; then
@@ -373,6 +418,7 @@ prepare_artifacts() {
               exit 1
             fi
             package="${conda_package}"
+            requires="$(describe_conda_requires "${primary_file}")"
           elif [[ -z "${identity_file}" ]]; then
             release_catalog_error "artifact is not a valid Conda package and requires package_identity_file: $(jq -r '.path' <<<"${descriptor}")"
             exit 1
@@ -388,6 +434,9 @@ prepare_artifacts() {
 
       if [[ -n "${package}" ]]; then
         descriptor="$(jq -c --argjson package "${package}" '. + {package: $package}' <<<"${descriptor}")"
+      fi
+      if [[ -n "${requires}" ]]; then
+        descriptor="$(jq -c --argjson requires "${requires}" '. + {requires: $requires}' <<<"${descriptor}")"
       fi
       prepared_artifacts="$(jq -cn --argjson current "${prepared_artifacts}" --argjson descriptor "${descriptor}" '$current + [$descriptor]')"
     done < <(jq -c '.[]' <<<"${configured_artifacts}")
@@ -524,7 +573,8 @@ shopt -s globstar nullglob
 while IFS= read -r descriptor; do
   if ! jq -e '
     type == "object"
-    and (keys - ["path", "package_identity_file", "package"] | length == 0)
+    and (keys - ["path", "package_identity_file", "package", "requires"] | length == 0)
+    and ((has("requires") | not) or (.requires | type == "array" and all(.[]; type == "string" and length > 0)))
     and (.path | type == "string" and length > 0)
     and ((.package_identity_file // "") | type == "string")
     and ([has("package"), has("package_identity_file")] | map(select(.)) | length == 1)
@@ -562,7 +612,9 @@ while IFS= read -r descriptor; do
     --arg sbom "${sbom_path}" \
     --arg provenance "${provenance_path}" \
     --argjson package "${package}" \
-    '{release_catalog_key: $release_catalog_key, path: $path, sha256: $sha256, sbom: $sbom, sbom_kind: "generated-identity", provenance: $provenance, package: $package}')"
+    --argjson requires "$(jq -c '.requires // null' <<<"${descriptor}")" \
+    '{release_catalog_key: $release_catalog_key, path: $path, sha256: $sha256, sbom: $sbom, sbom_kind: "generated-identity", provenance: $provenance, package: $package}
+      | if $requires == null then . else .requires = $requires end')"
 
   jq --argjson entry "${entry}" '.entries += [$entry]' "${temporary_manifest}" >"${temporary_manifest}.next"
   mv "${temporary_manifest}.next" "${temporary_manifest}"

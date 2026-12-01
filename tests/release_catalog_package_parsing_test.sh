@@ -25,6 +25,10 @@ printf '%s\n' \
   'Metadata-Version: 2.1' \
   'Name: libkvikio-cu12' \
   'Version: 26.8.0a32' \
+  'Requires-Dist: librmm-cu12==26.8.*,>=0.0.0a0' \
+  'Requires-Dist: nvidia-nvcomp-cu12==5.1.0.21; platform_machine == "x86_64"' \
+  'Requires-Dist: pytest; extra == "test"' \
+  "Requires-Dist: Cupy_Cuda12x[all]>=13.6.0; extra=='cupy'" \
   >"${wheel_staging_directory}/libkvikio_cu12-26.8.0.dist-info/METADATA"
 (
   cd "${wheel_staging_directory}"
@@ -39,6 +43,8 @@ jq -e '
     path: "libkvikio_cu12-26.8.0a32-py3-none-manylinux_2_28_x86_64.whl",
     package: {ecosystem: "wheel", name: "libkvikio-cu12", version: "26.8.0a32", cuda_major: "12"}
   }]
+  # A dependency only an extra installs is not one the package needs.
+  and [.entries[].requires] == [["librmm-cu12", "nvidia-nvcomp-cu12"]]
 ' "${wheel_output_directory}/release-catalog-entries.json" >/dev/null
 
 jar_output_directory="${temporary_directory}/jars"
@@ -62,6 +68,8 @@ jq -e '
     path: "cuvs-java-26.08.0.jar",
     package: {ecosystem: "maven", name: "ai.rapids:cuvs-java", version: "26.08.0"}
   }]
+  # A JAR declares no dependencies the catalog can read, so it records none rather than an empty list.
+  and (.entries[0] | has("requires") | not)
 ' "${jar_output_directory}/release-catalog-entries.json" >/dev/null
 
 ambiguous_jar_directory="${temporary_directory}/ambiguous-jar"
@@ -105,7 +113,7 @@ tar -cjf \
   info/index.json
 
 jq -n \
-  '{name: "librmm", version: "26.08.00a32", build: "cuda12_260714_2f567060", subdir: "linux-64", depends: ["cuda-version >=12,<13"]}' \
+  '{name: "librmm", version: "26.08.00a32", build: "cuda12_260714_2f567060", subdir: "linux-64", depends: ["cuda-version >=12,<13", "libgcc >=14", "__glibc >=2.28,<3.0.a0", "cuda-version >=12,<13"]}' \
   >"${conda_staging_directory}/info/index.json"
 tar -cf "${temporary_directory}/info-librmm.tar" -C "${conda_staging_directory}" info/index.json
 zstd -q -f "${temporary_directory}/info-librmm.tar" -o "${temporary_directory}/info-librmm.tar.zst"
@@ -131,6 +139,7 @@ jq -e '
       platform: "linux-64",
       cuda_major: "12"
     }
+    and .requires == ["__glibc", "cuda-version", "libgcc"]
   )
   and any(.entries[];
     .path == "noarch/rapids-dask-dependency-26.08.0-py_0.tar.bz2"
@@ -141,6 +150,7 @@ jq -e '
       build: "py_0",
       platform: "noarch"
     }
+    and .requires == []
   )
 ' "${conda_output_directory}/release-catalog-entries.json" >/dev/null
 

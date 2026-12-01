@@ -75,7 +75,13 @@
         "package": {"$ref": "#/$defs/package"},
         "sbom": {"$ref": "#/$defs/relative_path"},
         "sbom_kind": {"const": "generated-identity"},
-        "provenance": {"$ref": "#/$defs/relative_path"}
+        "provenance": {"$ref": "#/$defs/relative_path"},
+        "requires": {
+          "description": "Names of the packages this package depends on, read from its own metadata: a Conda package's info/index.json depends, or a wheel's Requires-Dist except those only an extra installs. Absent when the format has no readable dependencies (a Maven JAR, or an identity from package_identity_file). Candidate rows download only the upstream packages their build reaches through these names.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        }
       }
     }
   }

@@ -30,6 +30,8 @@ inputs:
 outputs:
   changed_file_groups:
     value: ${{ steps.transform-changed-files.outputs.transformed-output }}
+  merge_base:
+    value: ${{ steps.fetch-history-and-compute-merge-base.outputs.merge_base }}
 
 runs:
   using: composite

@@ -515,6 +515,7 @@ if [[ -s "${key_build_inputs}" ]]; then
     --row-entrypoint "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" \
     --row-identity "${RELEASE_CANDIDATE_ROW_IDENTITY:-}" \
     --image-row "${image_row}" \
+    --row-matrix "${RELEASE_CANDIDATE_ROW_MATRIX:-}" \
     --build-inputs "${key_build_inputs}" \
     --upstream-inputs "${upstream_inputs}" \
     --output "${row_reuse_key_file}")"
@@ -673,7 +674,7 @@ if [[ -n "${row_reuse_key}" ]]; then
     printf ' --repository %q --train-sha256 %q' "${producer_repository}" "${RELEASE_CANDIDATE_TRAIN_SHA256}"
     printf ' --bucket %q --train-prefix %q' "${RELEASE_CANDIDATE_BUCKET}" "${RELEASE_CANDIDATE_TRAIN_PREFIX}"
     # shellcheck disable=SC2016 # expanded by the wrapper when it runs, not here
-    printf ' --run-id "${GITHUB_RUN_ID:?}" --run-attempt "${GITHUB_RUN_ATTEMPT:?}" --github-output "${GITHUB_OUTPUT:?}"\n'
+    printf ' --run-id "${GITHUB_RUN_ID:?}" --run-attempt "${GITHUB_RUN_ATTEMPT:?}" --github-output "${GITHUB_OUTPUT:?}" "$@"\n'
   } >"${tools}/candidate-row-reuse"
   chmod +x "${tools}/candidate-row-reuse"
 fi

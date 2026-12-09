@@ -67,6 +67,18 @@ it installs (`upstream_selection.py`, by their catalog sha256, which setup
 checks every download against) and its runtime image. Nothing bound to one run
 or one train is in it.
 
+A rapidsai/docker image row (`container:rapids-docker`) runs in no candidate image: it is built on the runner from
+the train's conda packages and the frozen `integration` source. Such a row passes its matrix row as `row-matrix`
+and is keyed from that row, the producer commit, its build, the train's tooling, its build inputs (which must name
+the frozen `integration`, `dependency-file-generator` and `rapids-metadata` sources) and the conda packages it
+installs. A row without a matrix row, or a train that records none of those inputs, is an error rather than a key
+that ignores them; `row-matrix` is refused for every other row.
+
+After a hit, `candidate-row-reuse --fetch-payloads <pattern>... --into <dir>` copies the reused artifacts' payloads
+whose file names match (plain names, no directory part) into `<dir>`, each checked against the checksum the earlier
+run's artifact index recorded. A docker image row uses it to recover its image record, so the job that assembles
+the multi-arch index reads the same record whether the row built or was reused.
+
 The `candidate-reuse-plan` action decides every package row of a release run
 before any build job starts, with the same modules, so it computes the same
 keys. It binds the rows an earlier complete run can supply and outputs each

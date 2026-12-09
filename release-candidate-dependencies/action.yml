@@ -69,6 +69,14 @@ inputs:
       input). It is keyed exactly as given; see row-entrypoint.
     required: false
     default: ""
+  row-matrix:
+    description: >-
+      A runner-built container row's matrix row, as JSON (artifact-family container, unit container:rapids-docker
+      only). The row is then keyed from this row, the train's conda packages it installs and the frozen sources it
+      consumes (integration, dependency-file-generator, rapids-metadata), with no runtime image. Required for such a
+      row, which is otherwise indistinguishable from its siblings; refused for any other row.
+    required: false
+    default: ""
   image-row:
     description: >-
       A candidate CI image row's matrix row, as JSON (artifact-family container only). The row is then keyed from its
@@ -118,6 +126,7 @@ runs:
         RELEASE_CANDIDATE_ROW_ENTRYPOINT: ${{ inputs.row-entrypoint }}
         RELEASE_CANDIDATE_ROW_IDENTITY: ${{ inputs.row-identity }}
         RELEASE_CANDIDATE_IMAGE_ROW: ${{ inputs.image-row }}
+        RELEASE_CANDIDATE_ROW_MATRIX: ${{ inputs.row-matrix }}
         RELEASE_CANDIDATE_SHARED_ACTIONS_REPOSITORY: ${{ github.action_repository }}
         RELEASE_CANDIDATE_SHARED_ACTIONS_REVISION: ${{ github.action_ref }}
         RELEASE_CANDIDATE_SHARED_WORKFLOWS_REPOSITORY: ${{ job.workflow_repository }}

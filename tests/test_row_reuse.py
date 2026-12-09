@@ -157,7 +157,7 @@ def index_run(
     return reference, payload_sha
 
 
-def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail="", missing_is_denied=False):
+def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail="", missing_is_denied=False, extra=()):
     fake = tmp_path / "bin" / "aws"
     fake.parent.mkdir(exist_ok=True)
     fake.write_text(FAKE_AWS)
@@ -195,6 +195,7 @@ def run_reuse(tmp_path, *, key=KEY, key_record=KEY_RECORD, attempt="1", fail="",
         "artifacts",
         "--github-output",
         str(output),
+        *extra,
     ]
     result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
@@ -566,3 +567,91 @@ def test_access_denied_is_not_a_miss_when_the_listing_is_denied_too(tmp_path):
     assert stderr in result.stderr  # noqa: S101
     assert outputs == {}  # noqa: S101
     assert not (tmp_path / "s3" / "candidate-store" / f"train-state/{TRAIN}").exists()  # noqa: S101
+
+
+# A row that reused an earlier run can fetch that run's small payloads (a docker image row's image record) so its
+# consumers in this run need no build. Each is checked against the checksum the earlier run's artifact index recorded.
+def index_run_with_records(root, records, **kwargs):
+    """Like index_run, but the earlier artifact also holds named record files."""
+    reference, _ = index_run(root, **kwargs)
+    index_path = root / "candidate-store" / reference["artifact_index_key"]
+    index = json.loads(index_path.read_text())
+    for name, data in records.items():
+        index["entries"].append({"path": name, "sha256": put(root, f"{reference['artifact_key']}/{name}", data)})
+    index_pointer = root / "candidate-store" / f"artifacts/kvikio/row-reuse-index/{KEY}/{ARTIFACT}/400-1.json"
+    pointer = json.loads(index_pointer.read_text())
+    data = json.dumps(index).encode()
+    index_path.write_bytes(data)
+    pointer["artifact_index_sha256"] = hashlib.sha256(data).hexdigest()
+    index_pointer.write_text(json.dumps(pointer))
+    return reference
+
+
+def fetch(tmp_path, *patterns, into="records"):
+    arguments = ["--fetch-payloads", *patterns, "--into", str(tmp_path / into)] if patterns else []
+    return run_reuse(tmp_path, extra=arguments)
+
+
+RECORDS = {"image-base-26.12-cuda12-amd64.oci-image.json": b'{"digest": "sha256:1"}', "package-identity.json": b"{}"}
+
+
+def test_a_reused_row_fetches_only_the_payloads_that_match_into_a_directory(tmp_path):
+    index_run_with_records(tmp_path / "s3", RECORDS)
+    result, outputs = fetch(tmp_path, "*.oci-image.json")
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs["reused"] == "true"  # noqa: S101
+    assert sorted(p.name for p in (tmp_path / "records").iterdir()) == [  # noqa: S101
+        "image-base-26.12-cuda12-amd64.oci-image.json"
+    ]
+    assert (tmp_path / "records/image-base-26.12-cuda12-amd64.oci-image.json").read_bytes() == RECORDS[  # noqa: S101
+        "image-base-26.12-cuda12-amd64.oci-image.json"
+    ]
+
+
+def test_a_row_that_builds_fetches_nothing(tmp_path):
+    result, outputs = fetch(tmp_path, "*.oci-image.json")
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs == {"reused": "false"}  # noqa: S101
+    assert not (tmp_path / "records").exists()  # noqa: S101
+
+
+def test_a_reused_artifact_with_no_matching_payload_fails_the_row(tmp_path):
+    index_run_with_records(tmp_path / "s3", {"package-identity.json": b"{}"})
+    result, _ = fetch(tmp_path, "*.oci-image.json")
+    assert result.returncode != 0  # noqa: S101
+    assert not (tmp_path / "records").exists() or not list((tmp_path / "records").iterdir())  # noqa: S101
+
+
+def test_a_payload_that_changed_since_the_index_is_not_written(tmp_path):
+    index_run_with_records(tmp_path / "s3", RECORDS)
+    name = "image-base-26.12-cuda12-amd64.oci-image.json"
+    victim = next((tmp_path / "s3/candidate-store").rglob(name))
+    victim.write_bytes(b'{"digest": "sha256:evil"}')
+    result, outputs = fetch(tmp_path, "*.oci-image.json")
+    # A changed payload makes the whole earlier run a miss (the row builds); nothing is ever written from it.
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs == {"reused": "false"}  # noqa: S101
+    assert not (tmp_path / "records").exists()  # noqa: S101
+
+
+@pytest.mark.parametrize("patterns", [["../*.json"], ["/etc/*"], ["a/b"], [""]])
+def test_a_pattern_that_is_not_a_plain_file_name_glob_is_refused(tmp_path, patterns):
+    index_run_with_records(tmp_path / "s3", RECORDS)
+    result, _ = fetch(tmp_path, *patterns)
+    assert result.returncode != 0  # noqa: S101
+    assert not (tmp_path / "records").exists()  # noqa: S101
+
+
+def test_a_file_already_in_the_directory_with_other_content_is_not_overwritten(tmp_path):
+    index_run_with_records(tmp_path / "s3", RECORDS)
+    (tmp_path / "records").mkdir()
+    existing = tmp_path / "records/image-base-26.12-cuda12-amd64.oci-image.json"
+    existing.write_bytes(b"other")
+    result, _ = fetch(tmp_path, "*.oci-image.json")
+    assert result.returncode != 0  # noqa: S101
+    assert existing.read_bytes() == b"other"  # noqa: S101
+
+
+def test_the_reuse_command_passes_its_arguments_through():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    assert r'--github-output "${GITHUB_OUTPUT:?}" "$@"\n' in setup  # noqa: S101

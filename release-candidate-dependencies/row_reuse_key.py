@@ -37,6 +37,12 @@ IMAGE = re.compile(r"ghcr\.io/rapidsai/release-candidates/ci-(conda|wheel)@sha25
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 TOOLS = ("gha-tools", "shared-actions", "shared-workflows")
 ENTRYPOINT = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
+# Container units whose image is built on the runner from the train's conda packages and frozen sources, not in a
+# candidate CI image and not from pinned base images. Each such row names its own matrix row (``--row-matrix``).
+RUNNER_BUILT_UNITS = ("container:rapids-docker",)
+RUNNER_BUILT_ROW_FIELDS = ("KIND", "ARCH", "CUDA_VER", "PYTHON_VER")
+RUNNER_BUILT_SOURCES = ("integration",)
+RUNNER_BUILT_TOOLS = ("dependency-file-generator", "rapids-metadata")
 DEVELOPMENT_TOOLING = "excluded for development"
 
 
@@ -64,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--image-row", default="", help="A container row's image matrix row, as JSON; --build-inputs are its inputs."
+    )
+    parser.add_argument(
+        "--row-matrix",
+        default="",
+        help="A runner-built container row's matrix row, as JSON; only for the units in RUNNER_BUILT_UNITS.",
     )
     parser.add_argument("--build-inputs", required=True)
     parser.add_argument("--upstream-inputs", required=True)
@@ -111,7 +122,14 @@ def main(argv: list[str] | None = None) -> int:
         build = {"entrypoint": args.row_entrypoint, "identity": identity}
 
     if args.image_row:
+        if args.row_matrix:
+            raise SystemExit("a row matrix is only for a runner-built container row, not an image row")
         return _image_key(args, revisions, build_inputs, tooling_in_keys, dependencies, build)
+    runner_built = args.family == "container" and args.unit in RUNNER_BUILT_UNITS
+    if args.row_matrix and not runner_built:
+        raise SystemExit("a row matrix is only for a runner-built container row")
+    if runner_built:
+        return _runner_built_key(args, revisions, build_inputs, tooling_in_keys, dependencies, build)
     if IMAGE.fullmatch(args.runtime_image) is None:
         print(
             f"no reuse key: {args.runtime_image or 'no image'} is not a digest-pinned candidate image", file=sys.stderr
@@ -144,6 +162,70 @@ def _write(record: dict, output: str) -> int:
     Path(output).write_bytes(data)
     print(hashlib.sha256(data).hexdigest())
     return 0
+
+
+def _runner_built_key(
+    args: argparse.Namespace,
+    revisions: dict,
+    inputs: dict,
+    tooling_in_keys: bool,
+    dependencies: list,
+    build: dict | None,
+) -> int:
+    """A runner-built container row's key (rapidsai/docker's images): its matrix row, producer commit, build, tooling,
+    the frozen sources it consumes and the exact train conda packages it installs.
+
+    Nothing else tells the rows of one release job apart (base and notebooks share unit, arch, CUDA and Python), so the
+    row's own matrix entry is required, and a train that records no conda packages or no frozen integration,
+    dependency-file-generator or rapids-metadata source is an error, never a key that ignores them.
+    """
+    if args.runtime_image:
+        raise SystemExit("a runner-built container row runs in no candidate image")
+    try:
+        row = json.loads(args.row_matrix) if args.row_matrix else None
+    except json.JSONDecodeError as error:
+        raise SystemExit("the row matrix must be JSON") from error
+    if (
+        not isinstance(row, dict)
+        or not all(isinstance(row.get(field), str) and row[field] for field in RUNNER_BUILT_ROW_FIELDS)
+        or not all(isinstance(value, (str, bool, int, float)) for value in row.values())
+    ):
+        raise SystemExit(
+            f"a runner-built container row needs its matrix row with {', '.join(RUNNER_BUILT_ROW_FIELDS)} "
+            "and only scalar values"
+        )
+    if (row["ARCH"], row["CUDA_VER"], row["PYTHON_VER"]) != (args.arch, args.cuda_version, args.python_version):
+        raise SystemExit("the row matrix's ARCH, CUDA_VER and PYTHON_VER must be the row's")
+    source_inputs = inputs.get("source_inputs")
+    sources = source_inputs.get("sources") if isinstance(source_inputs, dict) else None
+    tools = source_inputs.get("build_tools") if isinstance(source_inputs, dict) else None
+    for group, names, label in ((sources, RUNNER_BUILT_SOURCES, "source"), (tools, RUNNER_BUILT_TOOLS, "build tool")):
+        for name in names:
+            entry = group.get(name) if isinstance(group, dict) else None
+            if not isinstance(entry, dict) or SHA.fullmatch(str(entry.get("revision"))) is None:
+                raise SystemExit(f"the train does not freeze the {label} {name} this image is built from")
+    if not dependencies:
+        raise SystemExit("a runner-built container row installs the train's conda packages; none are recorded")
+    if build is None:
+        print("no reuse key: the row names no build (entrypoint and inputs)", file=sys.stderr)
+        return 0
+    record = {
+        "schema_version": 1,
+        "producer": {"repository": args.producer_repository, "sha": args.producer_sha},
+        "row": {
+            "unit": args.unit,
+            "family": args.family,
+            "arch": args.arch,
+            "cuda_version": args.cuda_version,
+            "python_version": args.python_version,
+        },
+        "matrix_row": row,
+        "build": build,
+        "implementation_revisions": revisions if tooling_in_keys else DEVELOPMENT_TOOLING,
+        "build_inputs": inputs,
+        "upstream": sorted(dependencies, key=lambda item: json.dumps(item, sort_keys=True)),
+    }
+    return _write(record, args.output)
 
 
 def _image_key(

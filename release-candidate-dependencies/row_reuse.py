@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import json
 import re
@@ -359,13 +360,58 @@ def bind_reuse(s3: S3, args: argparse.Namespace, chosen: tuple[str, str, dict[st
     return reused
 
 
+def fetch_payloads(s3: S3, reused: dict[str, dict[str, Any]], patterns: list[str], destination: Path) -> list[str]:
+    """Copy the reused artifacts' payloads whose names match a pattern into ``destination``; return their names.
+
+    For a row whose consumers need a small payload of the reused artifact (a docker image row's image record) in this
+    run. Each payload is read from the artifact the earlier run indexed and must hash to the checksum that run's
+    artifact index recorded, or the row fails. Nothing is written unless every payload is verified and none would
+    replace a different file; no match at all is an error, since the row then supplies nothing.
+    """
+    found: dict[str, bytes] = {}
+    for artifact, reference in sorted(reused.items()):
+        index = _json(s3, reference["artifact_index_key"])
+        for entry in index["entries"]:
+            path = entry["path"]
+            if "/" in path or not any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns):
+                continue
+            data = s3.get(f"{reference['artifact_key']}/{path}")
+            if data is None or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+                raise SystemExit(f"reused payload {path} of {artifact} is missing or differs from its artifact index")
+            if path in found and found[path] != data:
+                raise SystemExit(f"two reused artifacts have a different {path}")
+            found[path] = data
+    if not found:
+        raise SystemExit(f"the reused artifacts hold no payload matching {' '.join(patterns)}")
+    for name, data in found.items():
+        target = destination / name
+        if target.exists() and target.read_bytes() != data:
+            raise SystemExit(f"{target} already exists with different content")
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, data in found.items():
+        (destination / name).write_bytes(data)
+    return sorted(found)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("key", "key-file", "repository", "run-id", "run-attempt", "train-sha256", "bucket", "github-output"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--train-prefix", default="train-state")
     parser.add_argument("--content-prefix", default="artifacts")
+    parser.add_argument(
+        "--fetch-payloads",
+        nargs="+",
+        default=[],
+        metavar="PATTERN",
+        help="On a hit, copy the reused artifacts' payloads with a matching file name into --into.",
+    )
+    parser.add_argument("--into", type=Path, help="The directory --fetch-payloads writes to.")
     args = parser.parse_args(argv)
+    if bool(args.fetch_payloads) != bool(args.into):
+        raise SystemExit("--fetch-payloads and --into are given together")
+    if not all(pattern and "/" not in pattern and pattern not in (".", "..") for pattern in args.fetch_payloads):
+        raise SystemExit("--fetch-payloads takes plain file name patterns, with no directory part")
     record_bytes = Path(args.key_file).read_bytes()
     if not HEX64.fullmatch(args.key) or hashlib.sha256(record_bytes).hexdigest() != args.key:
         raise SystemExit("the row reuse key does not match its key record")
@@ -386,6 +432,9 @@ def main(argv: list[str] | None = None) -> int:
             output.write("reused=false\n")
             return 0
         bind_reuse(s3, args, chosen)
+        if args.fetch_payloads:
+            for name in fetch_payloads(s3, chosen[2], args.fetch_payloads, args.into):
+                print(f"Fetched {name} from run {chosen[0]}.{chosen[1]}.")
         output.write(f"reused=true\nrun={chosen[0]}.{chosen[1]}\n")
     return 0
 

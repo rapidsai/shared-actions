@@ -383,3 +383,169 @@ def test_setup_keys_an_image_row_from_its_image_inputs():
     assert '--build-inputs "${key_build_inputs}"' in setup  # noqa: S101
     action = (Path(__file__).parents[1] / "release-candidate-dependencies" / "action.yml").read_text()
     assert "RELEASE_CANDIDATE_IMAGE_ROW: ${{ inputs.image-row }}" in action  # noqa: S101
+
+
+# A rapidsai/docker image row (container:rapids-docker): built on the runner from the train's conda packages and the
+# frozen integration source, so it keys on those, on the producer commit and on its own matrix row (base and notebooks
+# share every other field).
+DOCKER_ROW = {
+    "KIND": "base",
+    "ARCH": "amd64",
+    "CUDA_VER": "13.4.3",
+    "CUDA_TAG": "13",
+    "PYTHON_VER": "3.14",
+    "LINUX_VER": "ubuntu24.04",
+}
+DOCKER_SOURCES = {
+    "schema_version": 1,
+    "sources": {
+        "docker": {"repository": "rapidsai/docker", "revision": "a" * 40},
+        "integration": {"repository": "rapidsai/integration", "revision": "b" * 40},
+    },
+    "build_tools": {
+        "dependency-file-generator": {"repository": "rapidsai/dependency-file-generator", "revision": "c" * 40},
+        "rapids-metadata": {"repository": "rapidsai/rapids-metadata", "revision": "d" * 40},
+    },
+}
+
+
+def docker_inputs(sources=None, **changes):
+    return build_inputs(source_inputs=sources or DOCKER_SOURCES, **changes)
+
+
+def docker_compute(tmp_path, *, inputs=None, row=None, deps=None, **overrides):
+    arguments = {
+        "producer-repository": "rapidsai/docker",
+        "unit": "container:rapids-docker",
+        "family": "container",
+        "cuda-version": "13.4.3",
+        "python-version": "3.14",
+        "runtime-image": None,
+        "row-entrypoint": "docker-images-build-release",
+        "row-identity": json.dumps({"sha-pinned": "yes", "rapids-version": "26.12"}),
+        "row-matrix": json.dumps(row or DOCKER_ROW),
+    }
+    arguments.update(overrides)
+    return compute(tmp_path, inputs=inputs or docker_inputs(), deps=deps or upstream(dependency()), **arguments)
+
+
+def docker_key(tmp_path, name, **overrides):
+    directory = tmp_path / name
+    directory.mkdir()
+    result, _ = docker_compute(directory, **overrides)
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    return result.stdout.strip()
+
+
+def test_a_docker_row_runs_in_no_candidate_image_and_is_keyed_by_its_matrix_row_and_inputs(tmp_path):
+    result, output = docker_compute(tmp_path)
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    record = json.loads(output.read_bytes())
+    assert result.stdout.strip() == hashlib.sha256(output.read_bytes()).hexdigest()  # noqa: S101
+    assert record["matrix_row"] == DOCKER_ROW  # noqa: S101
+    assert record["row"]["unit"] == "container:rapids-docker"  # noqa: S101
+    assert record["build_inputs"]["source_inputs"] == DOCKER_SOURCES  # noqa: S101
+    assert record["upstream"] == [dependency()]  # noqa: S101
+    assert "runtime_image" not in record  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"row": {**DOCKER_ROW, "KIND": "notebooks"}},
+        {"row": {**DOCKER_ROW, "LINUX_VER": "ubuntu22.04"}},
+        {"arch": "arm64", "row": {**DOCKER_ROW, "ARCH": "arm64"}},
+        {"cuda-version": "12.9.1", "row": {**DOCKER_ROW, "CUDA_VER": "12.9.1", "CUDA_TAG": "12"}},
+        {"producer-sha": "e" * 40},
+        {"implementation-revisions": json.dumps({**REVISIONS, "shared-workflows": "f" * 40})},
+        # A conda package the image installs was rebuilt.
+        {"deps": upstream(dependency(digest="c"))},
+        # The frozen integration source, or a tool the image installs, moved.
+        {
+            "inputs": docker_inputs(
+                {
+                    **DOCKER_SOURCES,
+                    "sources": {
+                        **DOCKER_SOURCES["sources"],
+                        "integration": {"repository": "rapidsai/integration", "revision": "9" * 40},
+                    },
+                }
+            )
+        },
+        {
+            "inputs": docker_inputs(
+                {
+                    **DOCKER_SOURCES,
+                    "build_tools": {
+                        **DOCKER_SOURCES["build_tools"],
+                        "rapids-metadata": {"repository": "rapidsai/rapids-metadata", "revision": "9" * 40},
+                    },
+                }
+            )
+        },
+        {"row-entrypoint": "docker-images-build-release-v2"},
+        {"row-identity": json.dumps({"sha-pinned": "yes", "rapids-version": "27.02"})},
+    ],
+)
+def test_every_input_that_decides_a_docker_image_changes_its_key(tmp_path, change):
+    assert docker_key(tmp_path, "base") != docker_key(tmp_path, "changed", **change)  # noqa: S101
+
+
+def test_a_docker_row_is_keyed_the_same_when_nothing_changed(tmp_path):
+    assert docker_key(tmp_path, "one") == docker_key(tmp_path, "two")  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # Nothing tells base from notebooks without the row's matrix entry: refuse, never share a key.
+        {"row-matrix": None},
+        {"row-matrix": ""},
+        {"row-matrix": "not json"},
+        {"row-matrix": "[]"},
+        {"row-matrix": json.dumps({**DOCKER_ROW, "ARCH": "arm64"})},
+        {"row-matrix": json.dumps({**DOCKER_ROW, "CUDA_VER": "12.9.1"})},
+        {"row-matrix": json.dumps({**DOCKER_ROW, "PYTHON_VER": "3.13"})},
+        {"row-matrix": json.dumps({**DOCKER_ROW, "KIND": ""})},
+        {"row-matrix": json.dumps({**DOCKER_ROW, "ARCHES": ["amd64", "arm64"]})},
+        {"row-matrix": json.dumps({k: v for k, v in DOCKER_ROW.items() if k != "KIND"})},
+        # A docker row runs in no candidate image.
+        {"runtime-image": IMAGE},
+        # Only the rapids-docker unit builds on the runner; anything else would be keyed without its environment.
+        {"unit": "container:ci-images"},
+        {"unit": "container:other"},
+        {"family": "conda"},
+        # It consumes the train's conda packages and frozen sources; a train that records none is not keyed blind.
+        {"deps": upstream()},
+        {"inputs": docker_inputs({"schema_version": 1, "sources": {}, "build_tools": {}})},
+        {"inputs": docker_inputs({**DOCKER_SOURCES, "sources": {"docker": DOCKER_SOURCES["sources"]["docker"]}})},
+        {"inputs": docker_inputs({**DOCKER_SOURCES, "build_tools": {}})},
+    ],
+)
+def test_a_docker_row_that_cannot_be_keyed_exactly_fails_instead_of_sharing_or_skipping_a_key(tmp_path, overrides):
+    result, output = docker_compute(tmp_path, **overrides)
+    assert result.returncode != 0  # noqa: S101
+    assert result.stdout == ""  # noqa: S101
+    assert not output.exists()  # noqa: S101
+
+
+def test_a_docker_row_that_names_no_build_gets_no_key(tmp_path):
+    result, output = docker_compute(tmp_path, **{"row-entrypoint": None, "row-identity": None})
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert result.stdout == ""  # noqa: S101
+    assert not output.exists()  # noqa: S101
+    assert "no reuse key" in result.stderr  # noqa: S101
+
+
+@pytest.mark.parametrize("unit", ["conda:kvikio", "container:ci-images"])
+def test_a_row_matrix_is_refused_outside_a_runner_built_container_row(tmp_path, unit):
+    result, _ = compute(tmp_path, **{"row-matrix": json.dumps(DOCKER_ROW), "unit": unit})
+    assert result.returncode != 0  # noqa: S101
+
+
+def test_candidate_setup_passes_the_row_matrix_to_the_key():
+    root = Path(__file__).parents[1] / "release-candidate-dependencies"
+    assert '--row-matrix "${RELEASE_CANDIDATE_ROW_MATRIX:-}"' in (root / "setup.sh").read_text()  # noqa: S101
+    action = (root / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_ROW_MATRIX: ${{ inputs.row-matrix }}" in action  # noqa: S101
+    assert "\n  row-matrix:\n" in action  # noqa: S101

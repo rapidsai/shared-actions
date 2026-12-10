@@ -54,3 +54,6 @@ ignore = [
     "ISC001",
 ]
 fixable = ["ALL"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_package_escrow_proxy.py" = ["S101", "S603", "S607", "RUF012"]

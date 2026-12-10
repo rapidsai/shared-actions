@@ -21,6 +21,18 @@ jobs:
           persist-credentials: false
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
+  test-package-escrow-proxy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Test the package escrow proxy
+        run: ./ci/run_package_escrow_proxy_tests.sh
+
   test-release-catalog-actions:
     runs-on: ubuntu-latest
     permissions:

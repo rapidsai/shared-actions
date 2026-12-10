@@ -1,0 +1,117 @@
+name: Serve the package escrow to pixi, uv and rattler-build
+description: >-
+  Start a read-only localhost proxy for one escrow snapshot (conda repodata and PEP 503 indexes plus the escrowed
+  files, in the escrow S3 bucket) and point pixi and uv at it, so a job resolves and downloads only what it needs
+  without reaching conda.anaconda.org or PyPI. The job must already hold AWS credentials with the package-escrow
+  read role (aws-actions/configure-aws-credentials exports AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+  AWS_SESSION_TOKEN); the proxy uses them, has no fallback to the public indexes, and fails the step when the
+  snapshot is not readable. Requires python3 on the runner and nothing from PyPI.
+
+inputs:
+  bucket:
+    description: Escrow S3 bucket (rapids-release-package-escrow).
+    required: true
+  region:
+    description: AWS region of the escrow bucket. A wrong region fails the step; it is never guessed.
+    required: true
+  snapshot:
+    description: >-
+      Snapshot id: the 64-character hash `package_escrow mirror --execute` prints and records in its manifest as
+      index_snapshot. It names the exact set of packages the tools can resolve.
+    required: true
+  channels:
+    description: >-
+      Space-separated conda channels to redirect to the escrow, as they appear in pixi.toml or a lockfile (for
+      conda-forge, https://conda.anaconda.org/conda-forge).
+    required: false
+    default: conda-forge
+
+outputs:
+  url:
+    description: Base URL of the proxy, http://127.0.0.1:<port>.
+    value: ${{ steps.proxy.outputs.url }}
+  conda-url:
+    description: >-
+      Conda channel root for the snapshot; <conda-url>/<channel> is a channel for rattler-build (--channel) or conda.
+    value: ${{ steps.proxy.outputs.conda-url }}
+  pypi-index:
+    description: PEP 503 index URL for the snapshot (set as UV_DEFAULT_INDEX and PIP_INDEX_URL for later steps).
+    value: ${{ steps.proxy.outputs.pypi-index }}
+
+runs:
+  using: composite
+  steps:
+    - name: Start the escrow proxy and configure the tools
+      id: proxy
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BUCKET: ${{ inputs.bucket }}
+        REGION: ${{ inputs.region }}
+        SNAPSHOT: ${{ inputs.snapshot }}
+        CHANNELS: ${{ inputs.channels }}
+      run: |
+        set -euo pipefail
+        if ! command -v python3 >/dev/null; then
+          echo "package-escrow-proxy needs python3 on the runner" >&2
+          exit 1
+        fi
+        read -r -a channels <<< "${CHANNELS}"
+        if [[ ${#channels[@]} -eq 0 ]]; then
+          echo "package-escrow-proxy needs at least one conda channel" >&2
+          exit 1
+        fi
+        for channel in "${channels[@]}"; do
+          if [[ ! "${channel}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]; then
+            echo "package-escrow-proxy: ${channel@Q} is not a conda channel name" >&2
+            exit 1
+          fi
+        done
+        workdir="${RUNNER_TEMP:?}/package-escrow"
+        rm -rf "${workdir}"
+        mkdir -p "${workdir}/pixi-home"
+        # The proxy validates bucket, region and snapshot, reads the job's AWS credentials from the environment, and
+        # checks that the snapshot is readable before it writes the port file.
+        nohup python3 "${ACTION_PATH}/escrow_proxy.py" \
+          --bucket "${BUCKET}" --region "${REGION}" --snapshot "${SNAPSHOT}" \
+          --port-file "${workdir}/port" > "${workdir}/proxy.log" 2>&1 &
+        pid=$!
+        for _ in $(seq 1 150); do
+          [[ -s "${workdir}/port" ]] && break
+          if ! kill -0 "${pid}" 2>/dev/null; then
+            echo "the escrow proxy exited before it was ready:" >&2
+            cat "${workdir}/proxy.log" >&2
+            exit 1
+          fi
+          sleep 0.2
+        done
+        if [[ ! -s "${workdir}/port" ]]; then
+          echo "the escrow proxy did not become ready in 30 s:" >&2
+          cat "${workdir}/proxy.log" >&2
+          kill "${pid}" 2>/dev/null || true
+          exit 1
+        fi
+        url="http://127.0.0.1:$(< "${workdir}/port")"
+        {
+          echo "[mirrors]"
+          for channel in "${channels[@]}"; do
+            printf '"https://conda.anaconda.org/%s" = ["%s/conda/%s/%s"]\n' "${channel}" "${url}" "${SNAPSHOT}" "${channel}"
+          done
+        } > "${workdir}/pixi-home/config.toml"
+        {
+          printf 'url=%s\n' "${url}"
+          printf 'conda-url=%s/conda/%s\n' "${url}" "${SNAPSHOT}"
+          printf 'pypi-index=%s/pypi/%s/simple\n' "${url}" "${SNAPSHOT}"
+        } >> "${GITHUB_OUTPUT}"
+        # Later steps: pixi reads its mirrors from PIXI_HOME/config.toml (a failed mirror is an error, not a fallback
+        # to conda.anaconda.org); uv and pip read one index, and any extra index is cleared so nothing else is tried.
+        {
+          printf 'PIXI_HOME=%s\n' "${workdir}/pixi-home"
+          printf 'UV_DEFAULT_INDEX=%s/pypi/%s/simple\n' "${url}" "${SNAPSHOT}"
+          printf 'PIP_INDEX_URL=%s/pypi/%s/simple\n' "${url}" "${SNAPSHOT}"
+          printf 'UV_EXTRA_INDEX_URL=\n'
+          printf 'PIP_EXTRA_INDEX_URL=\n'
+          printf 'NO_PROXY=127.0.0.1,%s\n' "${NO_PROXY:-}"
+          printf 'no_proxy=127.0.0.1,%s\n' "${no_proxy:-}"
+        } >> "${GITHUB_ENV}"
+        echo "escrow proxy for snapshot ${SNAPSHOT} is serving at ${url} (pid ${pid})"

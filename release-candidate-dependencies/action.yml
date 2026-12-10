@@ -84,6 +84,25 @@ inputs:
     required: false
     default: ""
 
+  package-escrow-bucket:
+    description: >-
+      Package escrow S3 bucket. Set with package-escrow-region and package-escrow-snapshot (all three or none) to point
+      pixi and uv at the escrowed packages for this snapshot instead of conda.anaconda.org and PyPI.
+    required: false
+    default: ""
+  package-escrow-region:
+    description: AWS region of the package escrow bucket; see package-escrow-bucket.
+    required: false
+    default: ""
+  package-escrow-snapshot:
+    description: Package escrow snapshot id (64 hex characters) recorded in the train; see package-escrow-bucket.
+    required: false
+    default: ""
+  package-escrow-channels:
+    description: Space-separated conda channels redirected to the escrow when it is enabled.
+    required: false
+    default: conda-forge
+
 runs:
   using: composite
   steps:
@@ -105,6 +124,16 @@ runs:
           exit 1
         fi
         echo "path=${action_path}" >>"${GITHUB_OUTPUT}"
+    - name: Serve the package escrow
+      if: inputs.package-escrow-bucket != '' || inputs.package-escrow-region != '' || inputs.package-escrow-snapshot != ''
+      shell: bash
+      env:
+        BUCKET: ${{ inputs.package-escrow-bucket }}
+        REGION: ${{ inputs.package-escrow-region }}
+        SNAPSHOT: ${{ inputs.package-escrow-snapshot }}
+        CHANNELS: ${{ inputs.package-escrow-channels }}
+        IMPLEMENTATION_PATH: ${{ steps.implementation.outputs.path }}
+      run: ${IMPLEMENTATION_PATH}/../package-escrow-proxy/start.sh
     - name: Prepare private candidate dependency views
       shell: bash
       env:

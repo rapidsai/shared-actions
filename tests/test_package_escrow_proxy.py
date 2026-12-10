@@ -198,7 +198,7 @@ ENVIRONMENT = {
 @pytest.fixture
 def served(fake_s3, tmp_path):
     port_file = tmp_path / "port"
-    process = subprocess.Popen(  # noqa: S603
+    process = subprocess.Popen(
         [
             sys.executable,
             str(ROOT / "escrow_proxy.py"),
@@ -275,7 +275,7 @@ def test_proxy_is_read_only(served):
 
 
 def run_proxy(args, env, tmp_path):
-    return subprocess.run(  # noqa: S603
+    return subprocess.run(
         [sys.executable, str(ROOT / "escrow_proxy.py"), *args, "--port-file", str(tmp_path / "port")],
         env=env,
         capture_output=True,
@@ -326,13 +326,7 @@ def test_action_has_no_default_for_bucket_region_or_snapshot_and_uses_no_secrets
     assert json.dumps(text).count("conda.anaconda.org") >= 1  # the pixi mirror is keyed on the real channel host
 
 
-# ----- the action's script, run for real against the fake S3 --------------------------------------------------------
-
-
-def action_script() -> str:
-    text = (ROOT / "action.yml").read_text()
-    body = text.split("      run: |\n", 1)[1]
-    return "\n".join(line[8:] if line.startswith(" " * 8) else line for line in body.splitlines()) + "\n"
+# ----- start.sh (shared by the action and release-candidate-dependencies), run against the fake S3 -----
 
 
 def run_action(tmp_path, fake_s3, *, snapshot=SNAP, channels="conda-forge", extra_env=None):
@@ -341,7 +335,9 @@ def run_action(tmp_path, fake_s3, *, snapshot=SNAP, channels="conda-forge", extr
     real = sys.executable
     # The action cannot take a test endpoint, so a python3 shim adds one when it launches the proxy.
     (shim / "python3").write_text(
-        f'#!/bin/bash\nif [[ "$1" == *escrow_proxy.py ]]; then exec {real} "$@" --endpoint-url {fake_s3}; fi\nexec {real} "$@"\n'
+        "#!/bin/bash\n"
+        f'if [[ "$1" == *escrow_proxy.py ]]; then exec {real} "$@" --endpoint-url {fake_s3}; fi\n'
+        f'exec {real} "$@"\n'
     )
     (shim / "python3").chmod(0o755)
     runner_temp = tmp_path / "runner"
@@ -363,7 +359,7 @@ def run_action(tmp_path, fake_s3, *, snapshot=SNAP, channels="conda-forge", extr
         **(extra_env or {}),
     }
     result = subprocess.run(
-        ["bash", "-c", action_script()], env=env, capture_output=True, text=True, timeout=90, check=False
+        ["bash", str(ROOT / "start.sh")], env=env, capture_output=True, text=True, timeout=90, check=False
     )
     return result, outputs, github_env, runner_temp
 
@@ -371,7 +367,7 @@ def run_action(tmp_path, fake_s3, *, snapshot=SNAP, channels="conda-forge", extr
 def stop_proxy(result):
     match = re.search(r"\(pid (\d+)\)", result.stdout)
     if match:
-        subprocess.run(["kill", match.group(1)], check=False)  # noqa: S603, S607
+        subprocess.run(["kill", match.group(1)], check=False)
 
 
 def test_action_script_starts_the_proxy_and_configures_pixi_and_uv(tmp_path, fake_s3):
@@ -402,7 +398,20 @@ def test_action_script_fails_with_the_proxy_log_when_the_snapshot_is_not_readabl
 
 @pytest.mark.parametrize("channels", ["", "conda-forge ../x", "a;b", "-bad"])
 def test_action_script_refuses_a_malformed_channel_before_starting_anything(tmp_path, fake_s3, channels):
-    result, outputs, _github_env, runner_temp = run_action(tmp_path, fake_s3, channels=channels)
+    result, _outputs, _github_env, runner_temp = run_action(tmp_path, fake_s3, channels=channels)
     assert result.returncode != 0
     assert not (runner_temp / "package-escrow").exists()
     assert FakeS3Handler.seen == []
+
+
+@pytest.mark.parametrize("missing", ["BUCKET", "REGION", "SNAPSHOT"])
+def test_start_script_requires_bucket_region_and_snapshot_together(tmp_path, fake_s3, missing):
+    result, outputs, github_env, runner_temp = run_action(tmp_path, fake_s3, extra_env={missing: ""})
+    assert result.returncode != 0 and missing.lower() in result.stderr.lower()
+    assert outputs.read_text() == "" and github_env.read_text() == ""
+    assert not (runner_temp / "package-escrow").exists() and FakeS3Handler.seen == []
+
+
+def test_action_runs_the_shared_start_script():
+    text = (ROOT / "action.yml").read_text()
+    assert '"${ACTION_PATH}/start.sh"' in text and "nohup" not in text

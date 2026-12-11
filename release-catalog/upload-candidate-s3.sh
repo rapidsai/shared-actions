@@ -140,6 +140,19 @@ if [[ "${actual_train_sha256}" != "${RELEASE_CANDIDATE_TRAIN_SHA256}" ]]; then
   echo "stored release train does not match RELEASE_CANDIDATE_TRAIN_SHA256" >&2
   exit 1
 fi
+# package-escrow-proxy/start.sh exports the snapshot this job read. A row may
+# upload only if it read exactly the snapshot its train names: one that
+# bypassed the escrow, or read another snapshot, built from other packages.
+escrow_snapshot="${PACKAGE_ESCROW_SNAPSHOT:-}"
+train_escrow_snapshot="$(jq -r '.package_escrow.snapshot // ""' "${train_path}")"
+if [[ -n "${escrow_snapshot}" && ! "${escrow_snapshot}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "PACKAGE_ESCROW_SNAPSHOT is not a package escrow snapshot id" >&2
+  exit 1
+fi
+if [[ "${escrow_snapshot}" != "${train_escrow_snapshot}" ]]; then
+  echo "this row read package escrow snapshot '${escrow_snapshot:-none}', but its train names '${train_escrow_snapshot:-none}'" >&2
+  exit 1
+fi
 mapfile -t source_input_targets < <(jq -er '[.entries[].release_catalog_key] | unique | .[]' "${entries_path}")
 if [[ "${#source_input_targets[@]}" -eq 0 ]]; then
   echo "release catalog entries contain no package identities" >&2
@@ -467,7 +480,9 @@ jq -n \
   --arg build_record_key "${build_record_key}" \
   --arg artifact_index_key "${artifact_index_key}" \
   --arg bundle_key "${bundle_key}" \
-  '{schema_version: 4, producer: "shared-workflows", storage_layout: 2, train_sha256: $train_sha256, repository: $repository, source_artifact: $source_artifact, source_run_id: $source_run_id, source_run_attempt: $source_run_attempt, build_input_digest: $build_input_digest, artifact_key: $artifact_key, build_record_key: $build_record_key, artifact_index_key: $artifact_index_key, bundle_key: $bundle_key}' \
+  --arg package_escrow_snapshot "${escrow_snapshot}" \
+  '{schema_version: 4, producer: "shared-workflows", storage_layout: 2, train_sha256: $train_sha256, repository: $repository, source_artifact: $source_artifact, source_run_id: $source_run_id, source_run_attempt: $source_run_attempt, build_input_digest: $build_input_digest, artifact_key: $artifact_key, build_record_key: $build_record_key, artifact_index_key: $artifact_index_key, bundle_key: $bundle_key}
+   + if $package_escrow_snapshot == "" then {} else {package_escrow_snapshot: $package_escrow_snapshot} end' \
   >"${reference_path}"
 
 upload_reference() {

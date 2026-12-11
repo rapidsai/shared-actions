@@ -443,6 +443,41 @@ if [[ "${#artifact_digests[@]}" -ne 11 ]]; then
   exit 1
 fi
 
+# ----- package escrow -----------------------------------------------------------
+# A row's train reference records the escrow snapshot the row read, and only a
+# row that read exactly the snapshot its train names may upload: a row that
+# bypassed the escrow, or read another snapshot, fails before anything is written.
+jq -e 'has("package_escrow_snapshot") | not' "${train}/101.1/${artifact_digest}/bundle-reference.conda.json" >/dev/null
+escrow_snapshot="$(printf 'e%.0s' $(seq 64))"
+other_snapshot="$(printf 'f%.0s' $(seq 64))"
+use_train() {
+  jq -S "$1" "${temporary_directory}/release-train.base.json" >|"${temporary_directory}/release-train.json"
+  train_sha256="$(jq -cSj 'del(.train_sha256)' "${temporary_directory}/release-train.json" | sha256sum | awk '{print $1}')"
+  mkdir -p "${temporary_directory}/s3/candidate-store/train-state/${train_sha256}"
+  command cp -f "${temporary_directory}/release-train.json" \
+    "${temporary_directory}/s3/candidate-store/train-state/${train_sha256}/release-train.json"
+}
+command cp -f "${temporary_directory}/release-train.json" "${temporary_directory}/release-train.base.json"
+escrow_train=".package_escrow = {bucket: \"rapids-release-package-escrow\", region: \"us-east-2\", snapshot: \"${escrow_snapshot}\", channels: \"conda-forge\"}"
+
+use_train "${escrow_train}"
+PACKAGE_ESCROW_SNAPSHOT="${escrow_snapshot}" run_upload 21 "${base_implementation_revisions}" >/dev/null
+escrow_reference="$(find "${temporary_directory}/s3/candidate-store/train-state/${train_sha256}/example/101.21" -name 'bundle-reference.conda.json' -print -quit)"
+jq -e --arg snapshot "${escrow_snapshot}" '.package_escrow_snapshot == $snapshot' "${escrow_reference}" >/dev/null
+
+for escrow_case in "${escrow_train}|" "${escrow_train}|${other_snapshot}" ".|${escrow_snapshot}" "${escrow_train}|not-a-snapshot"; do
+  use_train "${escrow_case%%|*}"
+  before_escrow="$(wc -l <"${temporary_directory}/put-objects.log")"
+  if PACKAGE_ESCROW_SNAPSHOT="${escrow_case#*|}" run_upload 22 "${base_implementation_revisions}" \
+    >/dev/null 2>"${temporary_directory}/escrow.error"; then
+    echo "upload accepted a row whose escrow snapshot is not its train's (${escrow_case})" >&2
+    exit 1
+  fi
+  grep -qF "package escrow" "${temporary_directory}/escrow.error"
+  [[ "$(wc -l <"${temporary_directory}/put-objects.log")" == "${before_escrow}" ]]
+done
+use_train "."
+
 # The legacy uploader must also work with a producer identity that cannot tag
 # newly created objects. Its identical retry must not rewrite any bytes.
 cp "${temporary_directory}/bundle/release-catalog-entries.conda.json" \

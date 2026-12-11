@@ -27,13 +27,35 @@ for channel in "${channels[@]}"; do
     exit 1
   fi
 done
+# The proxy trusts exactly one CA bundle for S3. SSL_CERT_FILE names it when set; otherwise it is the OS bundle (RHEL
+# and Rocky, then Debian and Ubuntu). The interpreter's own default is not used: on the Rocky ci-wheel image, Python
+# links an OpenSSL built with --openssldir=/etc/ssl, which holds no certificates there.
+if [[ -n "${SSL_CERT_FILE+set}" ]]; then
+  if [[ -z "${SSL_CERT_FILE}" || ! -f "${SSL_CERT_FILE}" || ! -r "${SSL_CERT_FILE}" ]]; then
+    echo "package-escrow-proxy: SSL_CERT_FILE ${SSL_CERT_FILE@Q} is not a readable file" >&2
+    exit 1
+  fi
+  ca_bundle="${SSL_CERT_FILE}"
+else
+  ca_bundle=""
+  for candidate in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
+    if [[ -f "${candidate}" && -r "${candidate}" ]]; then
+      ca_bundle="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${ca_bundle}" ]]; then
+    echo "package-escrow-proxy: no CA bundle at /etc/pki/tls/certs/ca-bundle.crt or /etc/ssl/certs/ca-certificates.crt; set SSL_CERT_FILE" >&2
+    exit 1
+  fi
+fi
 workdir="${RUNNER_TEMP:?}/package-escrow"
 rm -rf "${workdir}"
 mkdir -p "${workdir}/pixi-home"
 # The proxy validates bucket, region and snapshot, reads the job's AWS credentials from the environment, and
 # checks that the snapshot is readable before it writes the port file.
 nohup python3 "${here}/escrow_proxy.py" \
-  --bucket "${BUCKET}" --region "${REGION}" --snapshot "${SNAPSHOT}" \
+  --bucket "${BUCKET}" --region "${REGION}" --snapshot "${SNAPSHOT}" --ca-bundle "${ca_bundle}" \
   --port-file "${workdir}/port" --request-log "${workdir}/requests.log" > "${workdir}/proxy.log" 2>&1 &
 pid=$!
 for _ in $(seq 1 150); do

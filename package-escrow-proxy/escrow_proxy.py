@@ -28,6 +28,7 @@ import http.server
 import json
 import os
 import re
+import ssl
 import sys
 import threading
 import urllib.error
@@ -159,12 +160,29 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirects)
+def tls_context(ca_bundle: Path) -> ssl.SSLContext:
+    """Trust exactly the certificates in ``ca_bundle``.
+
+    The interpreter's default store is not used: the Rocky Linux ci-wheel image builds OpenSSL with
+    --openssldir=/etc/ssl, where Rocky keeps no certificates, so a default context there trusts nothing.
+    """
+    try:
+        return ssl.create_default_context(cafile=str(ca_bundle))
+    except (OSError, ssl.SSLError) as error:
+        raise SystemExit(f"escrow proxy: CA bundle {ca_bundle} cannot be loaded: {error}") from error
 
 
 class Bucket:
-    def __init__(self, bucket: str, region: str, credentials: Credentials, endpoint_url: str | None) -> None:
+    def __init__(
+        self,
+        bucket: str,
+        region: str,
+        credentials: Credentials,
+        endpoint_url: str | None,
+        context: ssl.SSLContext,
+    ) -> None:
         self.bucket, self.region, self.credentials = bucket, region, credentials
+        self.opener = urllib.request.build_opener(_NoRedirects, urllib.request.HTTPSHandler(context=context))
         if endpoint_url:  # path-style, for tests against a local fake
             parsed = urlparse(endpoint_url)
             self.base, self.host, self.prefix = endpoint_url.rstrip("/"), parsed.netloc, f"/{bucket}"
@@ -178,7 +196,7 @@ class Bucket:
         headers = sign_request(method, self.host, path, self.credentials, self.region, stamp, byte_range)
         request = urllib.request.Request(self.base + path, headers=headers, method=method)  # noqa: S310
         # The URL is https://<bucket>.s3.<region>.amazonaws.com (validated arguments) or a test endpoint.
-        return _OPENER.open(request, timeout=60)  # nosec B310
+        return self.opener.open(request, timeout=60)  # nosec B310
 
 
 def _content_type(key: str) -> str:
@@ -266,6 +284,9 @@ def main(argv: list[str] | None = None, environment: Mapping[str, str] | None = 
     parser.add_argument("--region", required=True)
     parser.add_argument("--snapshot", required=True)
     parser.add_argument("--endpoint-url", help="Path-style S3 endpoint, for tests only.")
+    parser.add_argument(
+        "--ca-bundle", required=True, type=Path, help="PEM file of the CAs to trust for S3; nothing else is trusted."
+    )
     parser.add_argument("--port", type=int, default=0, help="0 picks a free port.")
     parser.add_argument("--port-file", required=True, type=Path, help="Written, atomically, once the proxy is serving.")
     parser.add_argument("--request-log", required=True, type=Path, help="One JSON line per request, for report.py.")
@@ -277,8 +298,9 @@ def main(argv: list[str] | None = None, environment: Mapping[str, str] | None = 
     ):
         if not pattern.fullmatch(value):
             raise SystemExit(f"escrow proxy: {name} {value!r} is not valid")
+    context = tls_context(arguments.ca_bundle)
     credentials = credentials_from_environment(os.environ if environment is None else environment)
-    bucket = Bucket(arguments.bucket, arguments.region, credentials, arguments.endpoint_url)
+    bucket = Bucket(arguments.bucket, arguments.region, credentials, arguments.endpoint_url, context)
     # Serve nothing unless the snapshot is readable: a wrong id, role or region fails here, not in a tool later.
     try:
         bucket.request("HEAD", f"index/{arguments.snapshot}/snapshot.json").close()

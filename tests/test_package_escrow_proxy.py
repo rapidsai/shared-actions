@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import re
+import ssl
 import subprocess
 import sys
 import threading
@@ -188,6 +189,47 @@ def fake_s3():
     server.server_close()
 
 
+def _make_ca(directory: Path, name: str) -> tuple[Path, Path]:
+    key, cert = directory / f"{name}.key", directory / f"{name}.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", f"/CN={name}",
+         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+         "-keyout", str(key), "-out", str(cert)],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return key, cert
+
+
+@pytest.fixture(scope="session")
+def test_ca(tmp_path_factory):
+    """A throwaway CA, a server certificate it signs for 127.0.0.1, and an unrelated CA that did not sign it."""
+    directory = tmp_path_factory.mktemp("ca")
+    ca_key, ca_cert = _make_ca(directory, "escrow-test-ca")
+    _other_key, other_cert = _make_ca(directory, "unrelated-ca")
+    server_key, server_cert = directory / "server.key", directory / "server.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1",
+         "-CA", str(ca_cert), "-CAkey", str(ca_key), "-addext", "subjectAltName=IP:127.0.0.1",
+         "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "extendedKeyUsage=serverAuth",
+         "-keyout", str(server_key), "-out", str(server_cert)],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return {"ca": ca_cert, "other": other_cert, "server_cert": server_cert, "server_key": server_key}
+
+
+@pytest.fixture
+def https_s3(fake_s3, test_ca):
+    """The same fake S3 behind TLS, with a certificate that only the test CA vouches for."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeS3Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(test_ca["server_cert"], test_ca["server_key"])
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
 ENVIRONMENT = {
     "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE",
     "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
@@ -196,7 +238,7 @@ ENVIRONMENT = {
 
 
 @pytest.fixture
-def served(fake_s3, tmp_path):
+def served(fake_s3, test_ca, tmp_path):
     port_file = tmp_path / "port"
     process = subprocess.Popen(
         [
@@ -210,6 +252,8 @@ def served(fake_s3, tmp_path):
             SNAP,
             "--endpoint-url",
             fake_s3,
+            "--ca-bundle",
+            str(test_ca["ca"]),
             "--port-file",
             str(port_file),
             "--request-log",
@@ -276,12 +320,14 @@ def test_proxy_is_read_only(served):
     assert error.value.code in {405, 501}
 
 
-def run_proxy(args, env, tmp_path):
+def run_proxy(args, env, tmp_path, ca_bundle):
+    bundle = [] if ca_bundle is None else ["--ca-bundle", str(ca_bundle)]
     return subprocess.run(
         [
             sys.executable,
             str(ROOT / "escrow_proxy.py"),
             *args,
+            *bundle,
             "--port-file",
             str(tmp_path / "port"),
             "--request-log",
@@ -295,33 +341,93 @@ def run_proxy(args, env, tmp_path):
     )
 
 
-def test_startup_fails_loudly_when_the_snapshot_is_not_in_the_bucket(fake_s3, tmp_path):
+def test_startup_fails_loudly_when_the_snapshot_is_not_in_the_bucket(fake_s3, test_ca, tmp_path):
     other = "b" * 64
     result = run_proxy(
         ["--bucket", BUCKET, "--region", "us-east-2", "--snapshot", other, "--endpoint-url", fake_s3],
         ENVIRONMENT,
         tmp_path,
+        test_ca["ca"],
     )
     assert result.returncode != 0 and other in result.stderr
     assert not (tmp_path / "port").exists(), "a proxy that cannot see its snapshot must not start listening"
 
 
-def test_startup_fails_without_credentials_and_without_touching_s3(fake_s3, tmp_path):
+def test_startup_fails_without_credentials_and_without_touching_s3(fake_s3, test_ca, tmp_path):
     result = run_proxy(
-        ["--bucket", BUCKET, "--region", "us-east-2", "--snapshot", SNAP, "--endpoint-url", fake_s3], {}, tmp_path
+        ["--bucket", BUCKET, "--region", "us-east-2", "--snapshot", SNAP, "--endpoint-url", fake_s3],
+        {},
+        tmp_path,
+        test_ca["ca"],
     )
     assert result.returncode != 0 and "AWS_ACCESS_KEY_ID" in result.stderr
     assert FakeS3Handler.seen == []
 
 
 @pytest.mark.parametrize("snapshot", ["", "abc", "A" * 64, "../" + "a" * 61])
-def test_startup_refuses_a_malformed_snapshot_id(fake_s3, tmp_path, snapshot):
+def test_startup_refuses_a_malformed_snapshot_id(fake_s3, test_ca, tmp_path, snapshot):
     result = run_proxy(
         ["--bucket", BUCKET, "--region", "us-east-2", "--snapshot", snapshot, "--endpoint-url", fake_s3],
         ENVIRONMENT,
         tmp_path,
+        test_ca["ca"],
     )
     assert result.returncode != 0 and "snapshot" in result.stderr
+
+
+# ----- TLS: the proxy trusts exactly the CA bundle it is given --------------------------------------------------------
+# The Rocky Linux ci-wheel image builds OpenSSL with --openssldir=/etc/ssl, where Rocky keeps no certificates, so a
+# default context there trusts nothing and every S3 request failed with CERTIFICATE_VERIFY_FAILED. The bundle is now
+# named explicitly, and a missing or wrong one stops the proxy before it serves anything.
+
+
+def test_startup_reads_s3_over_tls_with_the_ca_bundle_it_is_given(https_s3, test_ca, tmp_path):
+    port_file = tmp_path / "port"
+    process = subprocess.Popen(
+        [sys.executable, str(ROOT / "escrow_proxy.py"), "--bucket", BUCKET, "--region", "us-east-2",
+         "--snapshot", SNAP, "--endpoint-url", https_s3, "--ca-bundle", str(test_ca["ca"]),
+         "--port-file", str(port_file), "--request-log", str(tmp_path / "requests.log")],
+        env=ENVIRONMENT, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        deadline = time.monotonic() + 20
+        while not port_file.exists() and time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
+        assert port_file.exists(), process.stderr.read() if process.poll() is not None else "proxy did not start"
+        assert [entry[:2] for entry in FakeS3Handler.seen] == [("HEAD", f"index/{SNAP}/snapshot.json")]
+        served_url = f"http://127.0.0.1:{port_file.read_text().strip()}"
+        assert get(f"{served_url}/pypi/{SNAP}/simple/").read() == b"<html></html>"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_startup_fails_when_the_ca_bundle_does_not_vouch_for_s3(https_s3, test_ca, tmp_path):
+    result = run_proxy(
+        ["--bucket", BUCKET, "--region", "us-east-2", "--snapshot", SNAP, "--endpoint-url", https_s3],
+        ENVIRONMENT,
+        tmp_path,
+        test_ca["other"],
+    )
+    assert result.returncode != 0 and "CERTIFICATE_VERIFY_FAILED" in result.stderr
+    assert not (tmp_path / "port").exists() and FakeS3Handler.seen == []
+
+
+@pytest.mark.parametrize("bundle", ["missing", "empty", "not-pem", None])
+def test_startup_refuses_a_missing_or_unusable_ca_bundle_without_touching_s3(fake_s3, tmp_path, bundle):
+    path = None if bundle is None else tmp_path / f"{bundle}.pem"
+    if bundle == "empty":
+        path.write_text("")
+    elif bundle == "not-pem":
+        path.write_text("not a certificate\n")
+    result = run_proxy(
+        ["--bucket", BUCKET, "--region", "us-east-2", "--snapshot", SNAP, "--endpoint-url", fake_s3],
+        ENVIRONMENT,
+        tmp_path,
+        path,
+    )
+    assert result.returncode != 0 and "ca-bundle" in result.stderr.lower().replace(" ", "-")
+    assert not (tmp_path / "port").exists() and FakeS3Handler.seen == []
 
 
 # ----- the action file ------------------------------------------------------------------------------------------------
@@ -339,14 +445,16 @@ def test_action_has_no_default_for_bucket_region_or_snapshot_and_uses_no_secrets
 # ----- start.sh (shared by the action and release-candidate-dependencies), run against the fake S3 -----
 
 
-def run_action(tmp_path, fake_s3, *, snapshot=SNAP, channels="conda-forge", extra_env=None):
+def run_action(tmp_path, fake_s3, ssl_cert_file, *, snapshot=SNAP, channels="conda-forge", extra_env=None):
     shim = tmp_path / "bin"
     shim.mkdir(exist_ok=True)
     real = sys.executable
-    # The action cannot take a test endpoint, so a python3 shim adds one when it launches the proxy.
+    # The action cannot take a test endpoint, so a python3 shim adds one when it launches the proxy, and records the
+    # arguments start.sh gave it.
     (shim / "python3").write_text(
         "#!/bin/bash\n"
-        f'if [[ "$1" == *escrow_proxy.py ]]; then exec {real} "$@" --endpoint-url {fake_s3}; fi\n'
+        f'if [[ "$1" == *escrow_proxy.py ]]; then printf "%s\\n" "$@" > {tmp_path}/proxy-args; '
+        f'exec {real} "$@" --endpoint-url {fake_s3}; fi\n'
         f'exec {real} "$@"\n'
     )
     (shim / "python3").chmod(0o755)
@@ -366,6 +474,7 @@ def run_action(tmp_path, fake_s3, *, snapshot=SNAP, channels="conda-forge", extr
         "GITHUB_OUTPUT": str(outputs),
         "GITHUB_ENV": str(github_env),
         **ENVIRONMENT,
+        **({} if ssl_cert_file is None else {"SSL_CERT_FILE": str(ssl_cert_file)}),
         **(extra_env or {}),
     }
     result = subprocess.run(
@@ -380,8 +489,10 @@ def stop_proxy(result):
         subprocess.run(["kill", match.group(1)], check=False)
 
 
-def test_action_script_starts_the_proxy_and_configures_pixi_and_uv(tmp_path, fake_s3):
-    result, outputs, github_env, runner_temp = run_action(tmp_path, fake_s3, channels="conda-forge rapidsai")
+def test_action_script_starts_the_proxy_and_configures_pixi_and_uv(tmp_path, fake_s3, test_ca):
+    result, outputs, github_env, runner_temp = run_action(
+        tmp_path, fake_s3, test_ca["ca"], channels="conda-forge rapidsai"
+    )
     try:
         assert result.returncode == 0, result.stderr
         values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
@@ -395,31 +506,63 @@ def test_action_script_starts_the_proxy_and_configures_pixi_and_uv(tmp_path, fak
         assert exported["PIXI_HOME"] == str(runner_temp / "package-escrow/pixi-home")
         assert exported["UV_EXTRA_INDEX_URL"] == "" and exported["PIP_EXTRA_INDEX_URL"] == ""
         assert get(f"{url}/pypi/{SNAP}/simple/").read() == b"<html></html>"
+        arguments = (tmp_path / "proxy-args").read_text().splitlines()
+        assert arguments[arguments.index("--ca-bundle") + 1] == str(test_ca["ca"]), "SSL_CERT_FILE names the bundle"
     finally:
         stop_proxy(result)
 
 
-def test_action_script_fails_with_the_proxy_log_when_the_snapshot_is_not_readable(tmp_path, fake_s3):
-    result, outputs, github_env, _runner_temp = run_action(tmp_path, fake_s3, snapshot="b" * 64)
+def test_action_script_fails_with_the_proxy_log_when_the_snapshot_is_not_readable(tmp_path, fake_s3, test_ca):
+    result, outputs, github_env, _runner_temp = run_action(tmp_path, fake_s3, test_ca["ca"], snapshot="b" * 64)
     assert result.returncode != 0
     assert "exited before it was ready" in result.stderr and "b" * 64 in result.stderr
     assert outputs.read_text() == "" and github_env.read_text() == "", "a failed start must configure nothing"
 
 
 @pytest.mark.parametrize("channels", ["", "conda-forge ../x", "a;b", "-bad"])
-def test_action_script_refuses_a_malformed_channel_before_starting_anything(tmp_path, fake_s3, channels):
-    result, _outputs, _github_env, runner_temp = run_action(tmp_path, fake_s3, channels=channels)
+def test_action_script_refuses_a_malformed_channel_before_starting_anything(tmp_path, fake_s3, test_ca, channels):
+    result, _outputs, _github_env, runner_temp = run_action(tmp_path, fake_s3, test_ca["ca"], channels=channels)
     assert result.returncode != 0
     assert not (runner_temp / "package-escrow").exists()
     assert FakeS3Handler.seen == []
 
 
 @pytest.mark.parametrize("missing", ["BUCKET", "REGION", "SNAPSHOT"])
-def test_start_script_requires_bucket_region_and_snapshot_together(tmp_path, fake_s3, missing):
-    result, outputs, github_env, runner_temp = run_action(tmp_path, fake_s3, extra_env={missing: ""})
+def test_start_script_requires_bucket_region_and_snapshot_together(tmp_path, fake_s3, test_ca, missing):
+    result, outputs, github_env, runner_temp = run_action(tmp_path, fake_s3, test_ca["ca"], extra_env={missing: ""})
     assert result.returncode != 0 and missing.lower() in result.stderr.lower()
     assert outputs.read_text() == "" and github_env.read_text() == ""
     assert not (runner_temp / "package-escrow").exists() and FakeS3Handler.seen == []
+
+
+@pytest.mark.parametrize("bundle", ["missing", "directory", "blank"])
+def test_start_script_refuses_an_ssl_cert_file_it_cannot_read(tmp_path, fake_s3, bundle):
+    if bundle == "directory":
+        path = tmp_path / "certs"
+        path.mkdir()
+    else:
+        path = "" if bundle == "blank" else tmp_path / "absent.pem"
+    result, outputs, github_env, runner_temp = run_action(tmp_path, fake_s3, path)
+    assert result.returncode != 0 and "SSL_CERT_FILE" in result.stderr
+    assert outputs.read_text() == "" and github_env.read_text() == ""
+    assert not (runner_temp / "package-escrow").exists() and FakeS3Handler.seen == []
+
+
+def test_start_script_uses_the_os_ca_bundle_when_ssl_cert_file_is_unset(tmp_path, fake_s3):
+    # Which bundle exists depends on the host; the script must pick the first that does, or name none and stop.
+    known = [Path("/etc/pki/tls/certs/ca-bundle.crt"), Path("/etc/ssl/certs/ca-certificates.crt")]
+    present = [path for path in known if path.is_file()]
+    result, outputs, github_env, _runner_temp = run_action(tmp_path, fake_s3, None)
+    try:
+        if present:
+            assert result.returncode == 0, result.stderr
+            arguments = (tmp_path / "proxy-args").read_text().splitlines()
+            assert arguments[arguments.index("--ca-bundle") + 1] == str(present[0])
+        else:
+            assert result.returncode != 0 and "no CA bundle" in result.stderr
+            assert outputs.read_text() == "" and github_env.read_text() == "" and FakeS3Handler.seen == []
+    finally:
+        stop_proxy(result)
 
 
 def test_action_runs_the_shared_start_script():
@@ -532,8 +675,8 @@ def test_report_refuses_a_malformed_log_line(tmp_path):
     assert result.returncode != 0 and "requests.log line 1" in result.stdout + result.stderr
 
 
-def test_start_script_hands_the_report_its_log_and_snapshot(tmp_path, fake_s3):
-    result, _outputs, github_env, runner_temp = run_action(tmp_path, fake_s3)
+def test_start_script_hands_the_report_its_log_and_snapshot(tmp_path, fake_s3, test_ca):
+    result, _outputs, github_env, runner_temp = run_action(tmp_path, fake_s3, test_ca["ca"])
     try:
         assert result.returncode == 0, result.stderr
         exported = dict(line.split("=", 1) for line in github_env.read_text().splitlines())

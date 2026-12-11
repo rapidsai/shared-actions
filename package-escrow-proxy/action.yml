@@ -5,7 +5,9 @@ description: >-
   without reaching conda.anaconda.org or PyPI. The job must already hold AWS credentials with the package-escrow
   read role (aws-actions/configure-aws-credentials exports AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
   AWS_SESSION_TOKEN); the proxy uses them, has no fallback to the public indexes, and fails the step when the
-  snapshot is not readable. Requires python3 on the runner and nothing from PyPI.
+  snapshot is not readable. Requires python3 on the runner and nothing from PyPI. The proxy trusts one CA bundle for
+  S3: SSL_CERT_FILE when set, else the OS bundle (/etc/pki/tls/certs/ca-bundle.crt, then
+  /etc/ssl/certs/ca-certificates.crt); with neither, the step fails.
 
 inputs:
   bucket:

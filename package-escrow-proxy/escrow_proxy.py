@@ -25,9 +25,11 @@ import datetime
 import hashlib
 import hmac
 import http.server
+import json
 import os
 import re
 import sys
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -185,31 +187,60 @@ def _content_type(key: str) -> str:
     return "text/html" if key.endswith(".html") else "application/octet-stream"
 
 
+def request_kind(key: str | None) -> str:
+    """What a request asked for, as the request log and the report name it."""
+    if key is None:
+        return "unmapped"
+    if key.startswith("index/"):
+        return "conda-index" if "/conda/" in key else "pypi-index"
+    return "conda-package" if key.startswith("conda/") else "pypi-file"
+
+
+class RequestLog:
+    """One JSON line per request (method, path, kind, status, bytes sent), appended as each request finishes."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.lock = path, threading.Lock()
+        path.touch()
+
+    def write(self, method: str, path: str, kind: str, status: int, sent: int) -> None:
+        line = json.dumps({"method": method, "path": path, "kind": kind, "status": status, "bytes": sent})
+        with self.lock, self.path.open("a") as handle:
+            handle.write(line + "\n")
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     bucket: Bucket
+    request_log: RequestLog
 
     def log_message(self, format: str, *args: object) -> None:
         return
 
+    def _refuse(self, method: str, key: str | None, status: int, message: str | None = None) -> None:
+        self.request_log.write(method, urlparse(self.path).path, request_kind(key), status, 0)
+        self.send_error(status, message)
+
     def _serve(self, method: str) -> None:
         key = map_path(urlparse(self.path).path)
         if key is None:
-            self.send_error(404)
+            self._refuse(method, key, 404)
             return
         byte_range = self.headers.get("Range")
         if byte_range is not None and not _RANGE.fullmatch(byte_range):
-            self.send_error(416)
+            self._refuse(method, key, 416)
             return
         try:
             response = self.bucket.request(method, key, byte_range)
         except urllib.error.HTTPError as error:
-            self.send_error(404 if error.code == 404 else 502, f"escrow bucket answered {error.code}")
+            self._refuse(method, key, 404 if error.code == 404 else 502, f"escrow bucket answered {error.code}")
             return
         except (urllib.error.URLError, OSError) as error:
-            self.send_error(502, f"escrow bucket unreachable: {error}")
+            self._refuse(method, key, 502, f"escrow bucket unreachable: {error}")
             return
+        sent = 0
+        status = 206 if response.status == 206 else 200
         with response:
-            self.send_response(206 if response.status == 206 else 200)
+            self.send_response(status)
             self.send_header("Content-Type", _content_type(key))
             self.send_header("Content-Length", response.headers["Content-Length"])
             self.send_header("Accept-Ranges", "bytes")
@@ -219,6 +250,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if method == "GET":
                 while chunk := response.read(CHUNK):
                     self.wfile.write(chunk)
+                    sent += len(chunk)
+        self.request_log.write(method, urlparse(self.path).path, request_kind(key), status, sent)
 
     def do_GET(self) -> None:
         self._serve("GET")
@@ -235,6 +268,7 @@ def main(argv: list[str] | None = None, environment: Mapping[str, str] | None = 
     parser.add_argument("--endpoint-url", help="Path-style S3 endpoint, for tests only.")
     parser.add_argument("--port", type=int, default=0, help="0 picks a free port.")
     parser.add_argument("--port-file", required=True, type=Path, help="Written, atomically, once the proxy is serving.")
+    parser.add_argument("--request-log", required=True, type=Path, help="One JSON line per request, for report.py.")
     arguments = parser.parse_args(argv)
     for name, pattern, value in (
         ("snapshot", _SNAPSHOT, arguments.snapshot),
@@ -252,7 +286,8 @@ def main(argv: list[str] | None = None, environment: Mapping[str, str] | None = 
         raise SystemExit(
             f"escrow proxy: snapshot {arguments.snapshot} is not readable in {arguments.bucket}: {error}"
         ) from error
-    handler = type("EscrowProxyHandler", (Handler,), {"bucket": bucket})
+    log = RequestLog(arguments.request_log)
+    handler = type("EscrowProxyHandler", (Handler,), {"bucket": bucket, "request_log": log})
     server = http.server.ThreadingHTTPServer(("127.0.0.1", arguments.port), handler)
     temporary = arguments.port_file.with_name(arguments.port_file.name + ".tmp")
     temporary.write_text(f"{server.server_address[1]}\n")

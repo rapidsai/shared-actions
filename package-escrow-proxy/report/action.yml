@@ -1,0 +1,18 @@
+name: Report what the job took from the package escrow
+description: >-
+  Summarize the escrow proxy's request log in the step summary, with a notice naming the snapshot and the packages it
+  served and a warning for requests the snapshot could not answer. Does nothing in a job that never started the proxy
+  (package-escrow-proxy or release-candidate-dependencies with the escrow inputs), so it can run unconditionally,
+  typically with if: always(). Fails when the proxy started but left no request log.
+
+runs:
+  using: composite
+  steps:
+    - name: Summarize the escrow requests
+      if: env.PACKAGE_ESCROW_REQUEST_LOG != ''
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python3 "${ACTION_PATH}/../report.py" --log "${PACKAGE_ESCROW_REQUEST_LOG}" \
+          --snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --summary "${GITHUB_STEP_SUMMARY}"

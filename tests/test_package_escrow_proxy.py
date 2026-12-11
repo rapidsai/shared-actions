@@ -212,6 +212,8 @@ def served(fake_s3, tmp_path):
             fake_s3,
             "--port-file",
             str(port_file),
+            "--request-log",
+            str(tmp_path / "requests.log"),
         ],
         env=ENVIRONMENT,
         stderr=subprocess.PIPE,
@@ -276,7 +278,15 @@ def test_proxy_is_read_only(served):
 
 def run_proxy(args, env, tmp_path):
     return subprocess.run(
-        [sys.executable, str(ROOT / "escrow_proxy.py"), *args, "--port-file", str(tmp_path / "port")],
+        [
+            sys.executable,
+            str(ROOT / "escrow_proxy.py"),
+            *args,
+            "--port-file",
+            str(tmp_path / "port"),
+            "--request-log",
+            str(tmp_path / "requests.log"),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -415,3 +425,126 @@ def test_start_script_requires_bucket_region_and_snapshot_together(tmp_path, fak
 def test_action_runs_the_shared_start_script():
     text = (ROOT / "action.yml").read_text()
     assert '"${ACTION_PATH}/start.sh"' in text and "nohup" not in text
+
+
+# ----- request log and report: a build row shows what it took from the escrow ---------------------------------------
+
+REPORT = ROOT / "report.py"
+
+
+def logged(tmp_path, count):
+    # A served request is logged once its body is sent, which can land just after the client has read it.
+    deadline = time.monotonic() + 10
+    while True:
+        lines = (tmp_path / "requests.log").read_text().splitlines()
+        if len(lines) >= count or time.monotonic() > deadline:
+            return [json.loads(line) for line in lines]
+        time.sleep(0.05)
+
+
+def test_proxy_logs_every_request_with_its_outcome(served, tmp_path):
+    get(f"{served}/pypi/{SNAP}/simple/").read()
+    get(f"{served}/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda").read()
+    with pytest.raises(urllib.error.HTTPError):
+        get(f"{served}/conda/{SNAP}/conda-forge/linux-64/absent-1.conda")
+    with pytest.raises(urllib.error.HTTPError):
+        get(f"{served}/manifests/secret.json")
+    FakeS3Handler.deny.add("conda/conda-forge/linux-64/zlib-1.conda")
+    with pytest.raises(urllib.error.HTTPError):
+        get(f"{served}/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda")
+    requests = logged(tmp_path, 5)
+    assert [(entry["kind"], entry["status"], entry["bytes"]) for entry in requests] == [
+        ("pypi-index", 200, len(b"<html></html>")),
+        ("conda-package", 200, 10),
+        ("conda-package", 404, 0),
+        ("unmapped", 404, 0),
+        ("conda-package", 502, 0),
+    ]
+    assert requests[2]["path"] == f"/conda/{SNAP}/conda-forge/linux-64/absent-1.conda"
+
+
+def run_report(tmp_path, lines, *, snapshot=SNAP, write_log=True):
+    log, summary = tmp_path / "requests.log", tmp_path / "summary.md"
+    if write_log:
+        log.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    summary.write_text("")
+    result = subprocess.run(
+        [sys.executable, str(REPORT), "--log", str(log), "--snapshot", snapshot, "--summary", str(summary)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return result, summary.read_text()
+
+
+def request(kind, status, path, size=0, method="GET"):
+    return {"method": method, "path": path, "kind": kind, "status": status, "bytes": size}
+
+
+def test_report_counts_what_the_escrow_served_and_refused(tmp_path):
+    zlib = f"/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda"
+    absent = f"/conda/{SNAP}/conda-forge/linux-64/absent-1.conda"
+    wheel = f"/pypi/{SNAP}/files/ab/{'ab' * 32}/pkg-1.0-py3-none-any.whl"
+    lines = [
+        request("conda-index", 200, f"/conda/{SNAP}/conda-forge/linux-64/repodata.json", 100),
+        request("conda-package", 200, zlib, 10),
+        request("conda-package", 206, zlib, 4),
+        request("conda-package", 404, absent),
+        request("pypi-index", 200, f"/pypi/{SNAP}/simple/pkg/", 50),
+        request("pypi-file", 200, wheel, 1000),
+        request("pypi-file", 200, wheel, 0, method="HEAD"),
+        request("unmapped", 404, "/elsewhere"),
+    ]
+    result, summary = run_report(tmp_path, lines)
+    assert result.returncode == 0, result.stderr
+    assert f"::notice title=Package escrow::snapshot {SNAP}: served 1 conda packages and 1 PyPI files" in result.stdout
+    assert "::warning title=Package escrow refused 2 requests::" in result.stdout
+    assert absent in result.stdout and "/elsewhere" in result.stdout
+    assert f"### Package escrow snapshot `{SNAP}`" in summary
+    assert "| conda packages | 1 |" in summary and "| PyPI files | 1 |" in summary
+    assert "| refused (not in the snapshot) | 2 |" in summary
+
+
+def test_report_warns_when_the_escrow_served_no_package(tmp_path):
+    result, summary = run_report(tmp_path, [request("pypi-index", 200, f"/pypi/{SNAP}/simple/", 5)])
+    assert result.returncode == 0, result.stderr
+    assert "::warning title=Package escrow served no package::" in result.stdout
+    assert "| conda packages | 0 |" in summary
+
+
+def test_report_counts_bucket_errors_apart_from_refusals(tmp_path):
+    zlib = f"/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda"
+    result, summary = run_report(tmp_path, [request("conda-package", 502, zlib)])
+    assert "| bucket errors | 1 |" in summary and "| refused (not in the snapshot) | 0 |" in summary
+    assert "::warning title=Package escrow could not read the bucket 1 times::" in result.stdout
+
+
+def test_report_fails_when_the_proxy_left_no_log(tmp_path):
+    result, summary = run_report(tmp_path, [], write_log=False)
+    assert result.returncode != 0
+    assert "no request log" in result.stdout + result.stderr and summary == ""
+
+
+def test_report_refuses_a_malformed_log_line(tmp_path):
+    (tmp_path / "requests.log").write_text("not json\n")
+    result, _summary = run_report(tmp_path, [], write_log=False)
+    assert result.returncode != 0 and "requests.log line 1" in result.stdout + result.stderr
+
+
+def test_start_script_hands_the_report_its_log_and_snapshot(tmp_path, fake_s3):
+    result, _outputs, github_env, runner_temp = run_action(tmp_path, fake_s3)
+    try:
+        assert result.returncode == 0, result.stderr
+        exported = dict(line.split("=", 1) for line in github_env.read_text().splitlines())
+        assert exported["PACKAGE_ESCROW_REQUEST_LOG"] == str(runner_temp / "package-escrow/requests.log")
+        assert exported["PACKAGE_ESCROW_SNAPSHOT"] == SNAP
+    finally:
+        stop_proxy(result)
+
+
+def test_report_action_runs_only_when_the_proxy_started_and_writes_the_step_summary():
+    action = (ROOT / "report" / "action.yml").read_text()
+    assert "if: env.PACKAGE_ESCROW_REQUEST_LOG != ''" in action
+    assert '"${ACTION_PATH}/../report.py" --log "${PACKAGE_ESCROW_REQUEST_LOG}"' in action
+    assert '--snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --summary "${GITHUB_STEP_SUMMARY}"' in action

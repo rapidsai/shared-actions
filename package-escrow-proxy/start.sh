@@ -34,7 +34,7 @@ mkdir -p "${workdir}/pixi-home"
 # checks that the snapshot is readable before it writes the port file.
 nohup python3 "${here}/escrow_proxy.py" \
   --bucket "${BUCKET}" --region "${REGION}" --snapshot "${SNAPSHOT}" \
-  --port-file "${workdir}/port" > "${workdir}/proxy.log" 2>&1 &
+  --port-file "${workdir}/port" --request-log "${workdir}/requests.log" > "${workdir}/proxy.log" 2>&1 &
 pid=$!
 for _ in $(seq 1 150); do
   [[ -s "${workdir}/port" ]] && break
@@ -67,6 +67,9 @@ url="http://127.0.0.1:$(< "${workdir}/port")"
 # to conda.anaconda.org); uv and pip read one index, and any extra index is cleared so nothing else is tried.
 {
   printf 'PIXI_HOME=%s\n' "${workdir}/pixi-home"
+  # The report action (package-escrow-proxy/report) reads these to summarize what the job took from the escrow.
+  printf 'PACKAGE_ESCROW_REQUEST_LOG=%s\n' "${workdir}/requests.log"
+  printf 'PACKAGE_ESCROW_SNAPSHOT=%s\n' "${SNAPSHOT}"
   printf 'UV_DEFAULT_INDEX=%s/pypi/%s/simple\n' "${url}" "${SNAPSHOT}"
   printf 'PIP_INDEX_URL=%s/pypi/%s/simple\n' "${url}" "${SNAPSHOT}"
   printf 'UV_EXTRA_INDEX_URL=\n'

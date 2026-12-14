@@ -161,6 +161,10 @@ if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" == "container" \
     exit 1
   fi
 fi
+external_conda_channels="$(bash "${script_directory}/external-conda-channels.sh" "${workspace}/release-train.json")" || {
+  echo "unable to read the release train's external component Conda channels" >&2
+  exit 1
+}
 rapids_cmake_sha="$(jq -r '.build_tool_revisions["rapids-cmake"] // empty' "${workspace}/release-train.json")"
 if [[ ! "${rapids_cmake_sha}" =~ ^[[:xdigit:]]{40}$ ]]; then
   echo "release train must lock rapids-cmake with build_tool_revisions.rapids-cmake; regenerate the train" >&2
@@ -721,6 +725,20 @@ for ((index = 0; index < ${#RATTLER_CHANNELS[@]}; index += 2)); do
       ;;
   esac
 done
+# The train's external components (independently released, pinned exactly by its locks) come from their
+# reviewed channel, after conda-forge so strict priority takes nothing from it that conda-forge has.
+read -r -a external_channels <<<"${RAPIDS_CANDIDATE_EXTERNAL_CONDA_CHANNELS:-}"
+for channel in "${external_channels[@]}"; do
+  case "${channel}" in
+    rapidsai)
+      candidate_channels+=(--channel "${channel}")
+      ;;
+    *)
+      echo "candidate build rejected external component Conda channel: ${channel}" >&2
+      return 1
+      ;;
+  esac
+done
 RATTLER_CHANNELS=("${candidate_channels[@]}")
 export RATTLER_CHANNELS
 EOF
@@ -812,6 +830,7 @@ fi
     && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
     && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" ]]; then
       printf 'RAPIDS_CANDIDATE_ORIGINAL_RATTLER_CHANNEL_STRING=%s\n' "${original_rattler}"
+      printf 'RAPIDS_CANDIDATE_EXTERNAL_CONDA_CHANNELS=%s\n' "${external_conda_channels}"
       printf 'RAPIDS_CANDIDATE_ORIGINAL_RATTLER_BUILD=%s\n' "${original_rattler_build}"
       printf 'RAPIDS_CANDIDATE_RECIPE_PATCHER=%s\n' "${IMPLEMENTATION_PATH}/patch_recipe.py"
       printf 'RAPIDS_CANDIDATE_BUILD_LOCK_PACKAGE=%s\n' "${lock_build_package}"

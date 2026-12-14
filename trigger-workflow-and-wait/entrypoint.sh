@@ -62,11 +62,43 @@ validate_args() {
     exit 1
   fi
 
-  if [ -z "${INPUT_GITHUB_TOKEN}" ]
+  # Owner and repo go into API paths; accept only GitHub name characters.
+  for name in "${INPUT_OWNER}" "${INPUT_REPO}"
+  do
+    case "$name" in
+      *[!A-Za-z0-9_.-]*)
+        echo "Error: 'owner' and 'repo' may contain only letters, digits, '.', '_' and '-'."
+        exit 1
+        ;;
+    esac
+  done
+
+  # Exactly one way to authenticate: a token, or GitHub App credentials.
+  if [ -n "${INPUT_GITHUB_TOKEN}" ]
   then
-    echo "Error: 'github_token' input is required."
+    if [ -n "${INPUT_APP_CLIENT_ID}${INPUT_APP_PRIVATE_KEY}" ]
+    then
+      echo "Error: give either 'github_token' or 'app_client_id' with 'app_private_key', not both."
+      usage_docs
+      exit 1
+    fi
+  elif [ -z "${INPUT_APP_CLIENT_ID}" ] || [ -z "${INPUT_APP_PRIVATE_KEY}" ]
+  then
+    echo "Error: 'github_token' is required, unless both 'app_client_id' and 'app_private_key' are given."
     usage_docs
     exit 1
+  else
+    case "${INPUT_APP_CLIENT_ID}" in
+      Iv*[!0-9A-Za-z.]*|Iv)
+        echo "Error: 'app_client_id' is not a GitHub App client ID (Iv...) or numeric app ID."
+        exit 1
+        ;;
+      Iv*) ;;
+      *[!0-9]*)
+        echo "Error: 'app_client_id' is not a GitHub App client ID (Iv...) or numeric app ID."
+        exit 1
+        ;;
+    esac
   fi
 
   if [ -z "${INPUT_WORKFLOW_FILE_NAME}" ]
@@ -95,11 +127,120 @@ lets_wait() {
   sleep "$wait_interval"
 }
 
+# GitHub App authentication.
+#
+# Installation tokens expire one hour after they are minted, and downstream
+# builds often run for longer. The current token lives in a file because api()
+# usually runs inside a command substitution, where variable changes do not
+# reach the parent shell. It is renewed when fewer than TOKEN_RENEW_MARGIN
+# seconds remain.
+TOKEN_RENEW_MARGIN="${TOKEN_RENEW_MARGIN:-600}"
+
+base64url() {
+  openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+
+app_jwt() {
+  now=$(date +%s)
+  header=$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | base64url)
+  # Backdate iat for clock skew; GitHub rejects exp more than 10 minutes out.
+  payload=$(jq -cn --arg iss "${INPUT_APP_CLIENT_ID}" --argjson now "$now" \
+    '{iat: ($now - 60), exp: ($now + 540), iss: $iss}' | base64url)
+  signature=$(printf '%s.%s' "$header" "$payload" |
+    openssl dgst -sha256 -binary -sign "${auth_dir}/app-key.pem" | base64url)
+  if [ -z "$signature" ]
+  then
+    echo >&2 "Error: could not sign the GitHub App JWT; check 'app_private_key'."
+    return 1
+  fi
+  printf '%s.%s.%s\n' "$header" "$payload" "$signature"
+}
+
+app_api() {
+  method=$1; app_path=$2; shift 2
+  jwt=$(app_jwt) || return 1
+  if ! app_response=$(curl --fail-with-body -sSL -X "$method" \
+      "${GITHUB_API_URL}${app_path}" \
+      -H "Authorization: Bearer ${jwt}" \
+      -H 'Accept: application/vnd.github+json' \
+      "$@")
+  then
+    echo >&2 "Error: GitHub App API call failed: ${method} ${app_path}"
+    echo >&2 "response: $app_response"
+    return 1
+  fi
+  printf '%s\n' "$app_response"
+}
+
+mint_installation_token() {
+  installation=$(app_api GET "/repos/${INPUT_OWNER}/${INPUT_REPO}/installation") || return 1
+  if ! installation_id=$(printf '%s' "$installation" | jq -er '.id')
+  then
+    echo >&2 "Error: the GitHub App is not installed on ${INPUT_OWNER}/${INPUT_REPO}."
+    return 1
+  fi
+  # Narrow the token to this one repository and to Actions, which is all the
+  # dispatch and run-status calls need.
+  request=$(jq -cn --arg repo "${INPUT_REPO}" \
+    '{repositories: [$repo], permissions: {actions: "write"}}')
+  minted=$(app_api POST "/app/installations/${installation_id}/access_tokens" \
+    -H 'Content-Type: application/json' --data "$request") || return 1
+  if ! token=$(printf '%s' "$minted" | jq -er '.token') ||
+     ! expires_at=$(printf '%s' "$minted" | jq -er '.expires_at') ||
+     ! expires_epoch=$(date -u -d "$expires_at" +%s)
+  then
+    echo >&2 "Error: unexpected response when minting an installation token."
+    return 1
+  fi
+  (
+    umask 077
+    printf '%s\n' "$token" >"${auth_dir}/token"
+    printf '%s\n' "$expires_epoch" >"${auth_dir}/token-expires"
+  )
+  echo >&2 "Minted a GitHub App installation token for ${INPUT_OWNER}/${INPUT_REPO}, valid until ${expires_at}."
+}
+
+current_token() {
+  if [ -n "${INPUT_GITHUB_TOKEN}" ]
+  then
+    printf '%s\n' "${INPUT_GITHUB_TOKEN}"
+    return
+  fi
+  expires_epoch=$(cat "${auth_dir}/token-expires")
+  if [ $((expires_epoch - $(date +%s))) -lt "${TOKEN_RENEW_MARGIN}" ]
+  then
+    mint_installation_token || return 1
+  fi
+  cat "${auth_dir}/token"
+}
+
+setup_auth() {
+  if [ -n "${INPUT_GITHUB_TOKEN}" ]
+  then
+    return
+  fi
+  auth_dir=$(mktemp -d)
+  trap 'rm -rf "${auth_dir}"' EXIT
+  (
+    umask 077
+    printf '%s\n' "${INPUT_APP_PRIVATE_KEY}" >"${auth_dir}/app-key.pem"
+  )
+  mint_installation_token || exit 1
+  # Runs dispatched with an App token are attributed to "<app-slug>[bot]".
+  if [ -z "${INPUT_GITHUB_USER}" ]
+  then
+    app=$(app_api GET /app) || exit 1
+    slug=$(printf '%s' "$app" | jq -er '.slug') || exit 1
+    INPUT_GITHUB_USER="${slug}[bot]"
+  fi
+}
+
 api() {
   path=$1; shift
+  bearer=$(current_token) || exit 1
   if response=$(curl --fail-with-body -sSL \
       "${GITHUB_API_URL}/repos/${INPUT_OWNER}/${INPUT_REPO}/actions/$path" \
-      -H "Authorization: Bearer ${INPUT_GITHUB_TOKEN}" \
+      -H "Authorization: Bearer ${bearer}" \
       -H 'Accept: application/vnd.github.v3+json' \
       -H 'Content-Type: application/json' \
       "$@")
@@ -128,7 +269,15 @@ get_workflow_runs() {
   since=${1:?}
   ref=${2:?}
 
-  query="event=workflow_dispatch&created=>=$since&branch=${ref}${INPUT_GITHUB_USER+&actor=}${INPUT_GITHUB_USER}&per_page=100"
+  actor=""
+  if [ -n "${INPUT_GITHUB_USER}" ]
+  then
+    # Encode the login: App bot logins end in "[bot]", which curl would
+    # otherwise read as a URL glob.
+    actor="&actor=$(printf '%s' "${INPUT_GITHUB_USER}" | jq -sRr @uri)"
+  fi
+
+  query="event=workflow_dispatch&created=>=$since&branch=${ref}${actor}&per_page=100"
 
   echo "Getting workflow runs using query: ${query}" >&2
 
@@ -216,6 +365,7 @@ wait_for_workflow_to_finish() {
 
 main() {
   validate_args
+  setup_auth
 
   if [ "${trigger_workflow}" = true ]
   then
@@ -235,4 +385,8 @@ main() {
   fi
 }
 
-main
+# Tests source this file to call its functions without running the action.
+if [ "${TRIGGER_WORKFLOW_AND_WAIT_SOURCE_ONLY:-}" != true ]
+then
+  main
+fi

@@ -8,10 +8,23 @@ inputs:
     description: "Repository where the workflow is contained."
     required: true
   github_token:
-    description: "GitHub access token with access to the repository. It is recommended you put this token under secrets."
-    required: true
+    description: >-
+      GitHub access token with access to the repository. It is recommended you put this token under secrets.
+      Give either this or both app_client_id and app_private_key, not both.
+    required: false
+  app_client_id:
+    description: >-
+      Client ID of a GitHub App installed on owner/repo. With app_private_key, the action mints
+      short-lived installation tokens itself and renews them before they expire, so waits longer
+      than one hour keep working.
+    required: false
+  app_private_key:
+    description: "PEM private key of the GitHub App named by app_client_id. Put it under secrets."
+    required: false
   github_user:
-    description: "GitHub user whose access token is being used to trigger the workflow."
+    description: >-
+      GitHub user whose access token is being used to trigger the workflow.
+      With app credentials it defaults to the App's bot login, "<app-slug>[bot]".
     required: false
   ref:
     description: 'git reference (e.g. branch, tag, or commit SHA) for the workflow run. Default: main'

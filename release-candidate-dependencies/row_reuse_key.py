@@ -40,7 +40,9 @@ ENTRYPOINT = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 # Container units whose image is built on the runner from the train's conda packages and frozen sources, not in a
 # candidate CI image and not from pinned base images. Each such row names its own matrix row (``--row-matrix``).
 RUNNER_BUILT_UNITS = ("container:rapids-docker",)
-RUNNER_BUILT_ROW_FIELDS = ("KIND", "ARCH", "CUDA_VER", "PYTHON_VER")
+# One row builds both base and notebooks, so a row is told apart by its architecture, CUDA and Python (and the rest of
+# its matrix entry, which the key records whole); it names no image kind.
+RUNNER_BUILT_ROW_FIELDS = ("ARCH", "CUDA_VER", "PYTHON_VER")
 RUNNER_BUILT_SOURCES = ("integration",)
 RUNNER_BUILT_TOOLS = ("dependency-file-generator", "rapids-metadata")
 DEVELOPMENT_TOOLING = "excluded for development"
@@ -175,8 +177,8 @@ def _runner_built_key(
     """A runner-built container row's key (rapidsai/docker's images): its matrix row, producer commit, build, tooling,
     the frozen sources it consumes and the exact train conda packages it installs.
 
-    Nothing else tells the rows of one release job apart (base and notebooks share unit, arch, CUDA and Python), so the
-    row's own matrix entry is required, and a train that records no conda packages or no frozen integration,
+    Nothing else tells the rows of one release job apart (every row shares the unit and producer), so the row's own
+    matrix entry is required, and a train that records no conda packages or no frozen integration,
     dependency-file-generator or rapids-metadata source is an error, never a key that ignores them.
     """
     if args.runtime_image:

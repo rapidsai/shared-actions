@@ -386,15 +386,16 @@ def test_setup_keys_an_image_row_from_its_image_inputs():
 
 
 # A rapidsai/docker image row (container:rapids-docker): built on the runner from the train's conda packages and the
-# frozen integration source, so it keys on those, on the producer commit and on its own matrix row (base and notebooks
-# share every other field).
+# frozen integration source, so it keys on those, on the producer commit and on its own matrix row. One row builds both
+# base and notebooks, so the row carries no KIND: this is the entry shared-workflows' docker release workflow sends.
 DOCKER_ROW = {
-    "KIND": "base",
-    "ARCH": "amd64",
     "CUDA_VER": "13.4.3",
-    "CUDA_TAG": "13",
     "PYTHON_VER": "3.14",
     "LINUX_VER": "ubuntu24.04",
+    "LINUX_DISTRO": "ubuntu",
+    "LINUX_DISTRO_VER": "24.04",
+    "CUDA_TAG": "13",
+    "ARCH": "amd64",
 }
 DOCKER_SOURCES = {
     "schema_version": 1,
@@ -452,7 +453,7 @@ def test_a_docker_row_runs_in_no_candidate_image_and_is_keyed_by_its_matrix_row_
 @pytest.mark.parametrize(
     "change",
     [
-        {"row": {**DOCKER_ROW, "KIND": "notebooks"}},
+        {"row": {**DOCKER_ROW, "LINUX_DISTRO_VER": "22.04"}},
         {"row": {**DOCKER_ROW, "LINUX_VER": "ubuntu22.04"}},
         {"arch": "arm64", "row": {**DOCKER_ROW, "ARCH": "arm64"}},
         {"cuda-version": "12.9.1", "row": {**DOCKER_ROW, "CUDA_VER": "12.9.1", "CUDA_TAG": "12"}},
@@ -498,7 +499,7 @@ def test_a_docker_row_is_keyed_the_same_when_nothing_changed(tmp_path):
 @pytest.mark.parametrize(
     "overrides",
     [
-        # Nothing tells base from notebooks without the row's matrix entry: refuse, never share a key.
+        # Nothing tells the rows apart without the row's matrix entry: refuse, never share a key.
         {"row-matrix": None},
         {"row-matrix": ""},
         {"row-matrix": "not json"},
@@ -506,9 +507,11 @@ def test_a_docker_row_is_keyed_the_same_when_nothing_changed(tmp_path):
         {"row-matrix": json.dumps({**DOCKER_ROW, "ARCH": "arm64"})},
         {"row-matrix": json.dumps({**DOCKER_ROW, "CUDA_VER": "12.9.1"})},
         {"row-matrix": json.dumps({**DOCKER_ROW, "PYTHON_VER": "3.13"})},
-        {"row-matrix": json.dumps({**DOCKER_ROW, "KIND": ""})},
+        {"row-matrix": json.dumps({**DOCKER_ROW, "ARCH": ""})},
         {"row-matrix": json.dumps({**DOCKER_ROW, "ARCHES": ["amd64", "arm64"]})},
-        {"row-matrix": json.dumps({k: v for k, v in DOCKER_ROW.items() if k != "KIND"})},
+        {"row-matrix": json.dumps({k: v for k, v in DOCKER_ROW.items() if k != "ARCH"})},
+        {"row-matrix": json.dumps({k: v for k, v in DOCKER_ROW.items() if k != "CUDA_VER"})},
+        {"row-matrix": json.dumps({k: v for k, v in DOCKER_ROW.items() if k != "PYTHON_VER"})},
         # A docker row runs in no candidate image.
         {"runtime-image": IMAGE},
         # Only the rapids-docker unit builds on the runner; anything else would be keyed without its environment.

@@ -95,6 +95,12 @@ dependency SBOM will add. That will be a new `sbom_kind` value and a new
 
 The action is used via `rapidsai/shared-actions/release-catalog`.
 
+Candidate builds use the separate `release-catalog-dispatch` action. It names
+each job's envelope `release-catalog-entries.<source-artifact>.json` and uploads
+through `upload-candidate-s3.sh`, which implements immutable content bundles and
+train membership records. The standard `release-catalog` action retains its
+existing envelope name and `upload-s3.sh` upload contract.
+
 Configuration, materialization, and upload failures appear as GitHub Actions
 error annotations. When the scripts run outside GitHub Actions, the same errors
 are written to stderr with the responsible script name.
@@ -217,3 +223,112 @@ provenance without an SBOM cannot be matched to a package by name and version.
 Although CycloneDX can carry some build metadata, embedding provenance in the
 SBOM would not replace the in-toto/SLSA statement and would couple evidence
 with different consumers and lifecycles.
+
+## Prerequisite state
+
+The action requires `RAPIDS_SHA` in the job environment. It must identify the
+repository revision actually checked out and built:
+
+- Conda build workflows set `RAPIDS_SHA` to `git rev-parse HEAD` immediately
+  after checkout.
+- Wheel and custom workflows use `rapids-github-info`; it uses `inputs.sha`
+  when supplied and otherwise sets `RAPIDS_SHA` to `git rev-parse HEAD`.
+
+This distinction matters when a reusable workflow checks out a repository or
+revision different from the workflow event. Direct callers must likewise set
+`RAPIDS_SHA` to the checked-out commit instead of assuming `${{ github.sha }}`
+names the built source. Variables written to `GITHUB_ENV` are available to the
+action when it runs as a subsequent job step.
+
+## Planned build rows
+
+A build job in a generated release file passes its release-file job key
+(`project--job-name`, for example `raft--cpp-build`) as `candidate-job` to
+`release-catalog-dispatch`. The companion records it as `source.job`, next to
+the row's `source.matrix` (`arch`, `cuda_version`, `python_version`). Release
+tooling freezes the planned rows of every package unit and uses these fields to
+check that each planned row, and no other, produced catalog entries. A key that
+is not of that form is rejected. When `candidate-job` is empty the field is
+omitted, as for builds outside a release file.
+
+## Candidate build reuse
+
+For a release-candidate build, `release-candidate-dependencies` writes
+`RELEASE_CANDIDATE_UPSTREAM_INPUTS` to `GITHUB_ENV`. It is a sorted lock of the
+exact upstream Conda and wheel files actually materialized for the current job
+matrix. Each entry contains the file SHA-256 plus the producing RAPIDS
+repository SHA and build-input digest. `release-catalog` incorporates that lock
+into `build-record.json`. The same setup action writes
+`RELEASE_CANDIDATE_BUILD_INPUTS`, containing the checksum of the train lock
+receipt, the checksum of the train variant receipt, and the train's boolean
+`sccache` policy. It also records the frozen source-only dependency closure
+and build-tool revisions in `source_inputs`, and the train's release version
+and frozen package version maps in `versions`. The catalog uploader derives
+both again from the hashed train and catalog unit identities before accepting
+them, so a producer cannot omit or substitute an output-affecting source
+checkout or the versions its packages are stamped with. The record also includes the frozen `shared-workflows`,
+`shared-actions`, and `gha-tools` revisions and any build timestamp supplied to
+the package build. The timestamp is included because Conda packages and wheels
+can embed it in their bytes; workflows that do not use one record an empty,
+stable value. The record's SHA-256 determines the canonical
+artifact location. Therefore an unchanged build can be reused
+across candidate trains and GitHub retries, while a downstream build is
+necessarily distinct when an upstream package byte, selected upstream build, or
+shared build implementation changes. Lock, variant, or cache-policy changes
+also create a different canonical artifact identity, so an `sccache`-assisted
+build cannot be reused as a clean build. The locks intentionally omit GitHub
+run and attempt IDs.
+
+CI images additionally record a versioned `image_build_inputs` descriptor when
+the frozen train contains `candidate_image_policy`. This describes the exact
+recipe source commit, full image variant, implementation repositories and
+revisions, compiler-cache policy, and explicit freshness generation. An
+independent image recipe does not consume the package train's CMake,
+dependency-generator, metadata, or lock receipts; those inputs remain in the
+original complete build record but do not invalidate retained image selection.
+The source commit conservatively covers all committed recipe, context,
+Dockerfile and version-file changes, including unrelated edits in that image
+repository. Implementation changes also start a new eligible generation.
+
+The `retain` policy selects previously resolved private image bytes, including
+their existing base image and installed packages. It does not assert that an
+online cold build would reproduce those bytes. `--refresh-images` requests a
+cold image build, and `--image-refresh-key` can name a persistent new freshness
+generation. The controller verifies each prior image against its original
+train, catalog, completed execution and archive checksums before writing new
+train-owned selection references with the original provenance intact.
+Every fresh image build records a versioned `image_resolution` generation
+bound to the frozen train and GitHub execution in the canonical build record.
+This allows newly resolved bytes to coexist with earlier images even when
+the recipe, refresh key and build date are unchanged. Retention discovery
+continues to use the recipe descriptor; changing bytes within the same
+execution still fails the immutable upload.
+
+Package builds are not bit-for-bit reproducible either, so every other fresh
+build records the same kind of versioned `output_resolution` binding (policy
+`run-bound-rebuild`, train SHA-256, run ID and attempt). A rebuild with
+identical frozen inputs, such as a later train, a retry, or a rerun after a
+partial upload, therefore writes a new `artifacts/<repository>/<digest>`
+namespace instead of colliding with the earlier execution's objects. Reuse
+discovery compares the build record's inputs, not its digest, so compatible
+earlier builds are still found. An identical retry of the same attempt stays
+idempotent, and different bytes within one execution still fail.
+
+After a complete image upload, the writer publishes an immutable discovery
+pointer at
+`artifacts/ci-imgs/reuse-index/<image-input-sha>/<build-input-sha>/<run-id>-<attempt>.json`.
+It contains the descriptor, original execution reference, and hashes of the
+build record, artifact index and execution catalog. This pointer is written
+after the authoritative content and reference, so a failed upload cannot
+advertise a partial image. The pointer is only a discovery hint: consumers
+must still validate all referenced evidence and bytes. The execution suffix
+allows identical canonical image bytes to receive a new completed execution
+reference without replacing or conflicting with a prior immutable pointer.
+
+Before a candidate job can use this mechanism, its dependency setup compares
+the running reusable workflow SHA and composite-action SHA with the train's
+`shared-workflows` and `shared-actions` entries. It also installs `gha-tools`
+at the train's exact SHA and makes that checkout the job's tool path. The
+catalog uploader repeats the `shared-actions` and `gha-tools` comparison before
+writing S3 content. A mismatch is a build error, not an informational warning:
+one train must not combine artifacts produced by different shared build logic.

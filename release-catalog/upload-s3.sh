@@ -8,6 +8,7 @@ set -euo pipefail
 export RELEASE_CATALOG_SCRIPT_NAME="upload-s3.sh"
 export RELEASE_CATALOG_ERROR_TITLE="Release catalog upload failed"
 # shellcheck source=release-catalog/error.sh
+# shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/error.sh"
 
 require_value() {
@@ -55,7 +56,7 @@ safe_relative_path() {
   [[ -n "${path}" && "${path}" != /* && "${path}" != ../* && "${path}" != */../* && "${path}" != *'/..' ]]
 }
 
-base_key="${RELEASE_CANDIDATE_TRAIN_SHA256}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${RELEASE_SOURCE_ARTIFACT_NAME}"
+base_key="${RELEASE_CANDIDATE_TRAIN_SHA256}/${RELEASE_CANDIDATE_PRODUCER_REPOSITORY:-${GITHUB_REPOSITORY}}/${GITHUB_RUN_ID}/${RELEASE_SOURCE_ARTIFACT_NAME}"
 if [[ -n "${RELEASE_CANDIDATE_PREFIX}" ]]; then
   base_key="${RELEASE_CANDIDATE_PREFIX}/${base_key}"
 fi
@@ -80,7 +81,7 @@ upload_one() {
     return
   fi
 
-  if ! aws s3api put-object --bucket "${RELEASE_CANDIDATE_BUCKET}" --key "${object_key}" --body "${local_path}" --checksum-algorithm SHA256 --checksum-sha256 "${checksum}" --if-none-match '*' --tagging 'release-candidate-status=candidate' >/dev/null 2>&1; then
+  if ! aws s3api put-object --bucket "${RELEASE_CANDIDATE_BUCKET}" --key "${object_key}" --body "${local_path}" --checksum-algorithm SHA256 --checksum-sha256 "${checksum}" --if-none-match '*' >/dev/null 2>&1; then
     aws s3api head-object --bucket "${RELEASE_CANDIDATE_BUCKET}" --key "${object_key}" --checksum-mode ENABLED >"${head_metadata}"
     if [[ "$(jq -r '.ChecksumSHA256 // empty' "${head_metadata}")" != "${checksum}" ]]; then
       release_catalog_error "candidate object could not be written immutably: ${object_key}"
@@ -97,4 +98,5 @@ for relative_path in "${companion_paths[@]}"; do
   upload_one "${relative_path}"
 done
 
-printf 'Release catalog companion: s3://%s/%s\n' "${RELEASE_CANDIDATE_BUCKET}" "${base_key}" >>"${GITHUB_STEP_SUMMARY}"
+# Logged, not a step summary: one block per matrix row floods a release run's page.
+printf 'Release catalog companion: s3://%s/%s\n' "${RELEASE_CANDIDATE_BUCKET}" "${base_key}"

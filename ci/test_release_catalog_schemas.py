@@ -45,6 +45,14 @@ def main() -> None:
     wrong_producer = {**example, "producer": "some-other-tool"}
     if not list(entries.iter_errors(wrong_producer)):
         raise ValueError("entries schema accepted an unknown producer")
+    with_job = {**example, "source": {**example["source"], "job": "cuvs--java-build"}}
+    errors = list(entries.iter_errors(with_job))
+    if errors:
+        raise ValueError(f"entries schema rejected a release-file job key: {errors[0].message}")
+    for bad_job in ("cuvs", "Cuvs--Build", "cuvs--build/x", "--build"):
+        bad = {**example, "source": {**example["source"], "job": bad_job}}
+        if not list(entries.iter_errors(bad)):
+            raise ValueError(f"entries schema accepted job key {bad_job!r}")
 
 
 if __name__ == "__main__":

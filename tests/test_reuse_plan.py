@@ -34,6 +34,41 @@ IMAGES = {
     f"ci-conda:13-{arch}": "ghcr.io/rapidsai/release-candidates/ci-conda@sha256:" + digit * 64
     for arch, digit in (("amd64", "6"), ("arm64", "7"))
 }
+
+
+# The train's locks receipt, staged beside it as Create/Update Train stages it; each row's key holds its own records.
+def _lock(repository, platform, environment, sha="c"):
+    return {
+        "scope": {"repository": repository, "platform": platform, "cuda": "13", "environment": environment},
+        "path": f"locks/conda/{platform}/cuda-13/{repository}/{environment}-constraints.txt",
+        "sha256": sha * 64,
+        "closure_sha256": sha * 64,
+    }
+
+
+LOCKS = {
+    "schema_version": 6,
+    "bootstrap_conda": [
+        {"package": package, "path": f"bootstrap-channel/noarch/{package}-1.0-py_0.conda", "sha256": "a" * 64}
+        for package in ("rapids-build-backend", "rapids-dependency-file-generator")
+    ],
+    "conda": [
+        _lock(repository, platform, environment)
+        for repository in ("rapids-logger", "kvikio")
+        for platform in ("linux-64", "linux-aarch64")
+        for environment in ("build", "host")
+    ],
+    "wheel": [
+        {
+            "scope": {"platform": platform, "cuda": "13", "python": "3.12"},
+            "path": f"locks/wheel/{platform}/cuda-13/python-3.12/requirements.txt",
+            "sha256": "d" * 64,
+        }
+        for platform in ("x86_64-manylinux_2_28", "aarch64-manylinux_2_28")
+    ],
+}
+LOCKS_BYTES = json.dumps(LOCKS).encode()
+
 TRAIN = {
     "release_version": "26.12",
     "release_units": [
@@ -77,7 +112,7 @@ TRAIN = {
     },
     "build_implementation_revisions": TOOLS,
     "input_receipts": {
-        "locks": {"path": "locks/index.json", "sha256": "b" * 64},
+        "locks": {"path": "locks/index.json", "sha256": hashlib.sha256(LOCKS_BYTES).hexdigest()},
         "variants": {"path": "variants/collection.json", "sha256": "d" * 64},
     },
     "candidate_build_policy": {"sccache": True},
@@ -151,6 +186,7 @@ def make_store(tmp_path, monkeypatch):
     monkeypatch.setenv("AWS_CALLS", str(tmp_path / "aws-calls"))
     root = tmp_path / "s3" / "candidate-store"
     put(root, f"train-state/{CURRENT}/release-train.json", json.dumps({**TRAIN, "train_sha256": CURRENT}).encode())
+    put(root, f"train-state/{CURRENT}/inputs/locks/index.json", LOCKS_BYTES)
     put(
         root,
         f"train-state/{CURRENT}/scheduler-state.json",
@@ -179,7 +215,7 @@ def key_for(tmp_path, job, row, references, s3):
     train_path.write_text(json.dumps({**TRAIN, "train_sha256": CURRENT}))
     build = reuse_plan.build_inputs(TRAIN, reuse_plan._source_inputs(train_path, job["unit"], workspace))
     records = reuse_plan._catalog_records(s3, references)
-    return reuse_plan._row_key(job, row, TRAIN, build, records, IMAGES, workspace)
+    return reuse_plan._row_key(job, row, TRAIN, build, LOCKS, records, IMAGES, workspace)
 
 
 def index_row(root, tmp_path, job, row, *, references=(), run="400", attempt="1", complete=True, kind="conda_cpp"):
@@ -381,6 +417,59 @@ def test_a_changed_input_changes_the_key_and_builds(store, tmp_path):
     matrices, reused, _, _ = run_plan(tmp_path, {"schema_version": 1, "jobs": [KVIKIO_JOB, changed]})
     assert set(matrices) == {"rapids-logger--conda-cpp-build", "kvikio--cpp-build"}  # noqa: S101
     assert reused == []  # noqa: S101
+
+
+def relocked_train(root, locks, *, stored=None):
+    """Stage a train like TRAIN whose locks receipt is ``locks`` (an object, or raw bytes); return its digest."""
+    data = locks if isinstance(locks, bytes) else json.dumps(locks).encode()
+    receipt = {"path": "locks/index.json", "sha256": hashlib.sha256(data).hexdigest()}
+    train = {**TRAIN, "input_receipts": {**TRAIN["input_receipts"], "locks": receipt}}
+    digest = train_digest(train)
+    put(root, f"train-state/{digest}/release-train.json", json.dumps({**train, "train_sha256": digest}).encode())
+    if stored is not False:
+        put(root, f"train-state/{digest}/inputs/locks/index.json", data if stored is None else stored)
+    put(
+        root,
+        f"train-state/{digest}/scheduler-state.json",
+        json.dumps({"workflow_runs": {"rapids-logger": RUN, "kvikio": RUN, "ci-imgs": RUN}}).encode(),
+    )
+    return digest
+
+
+def test_a_relock_that_leaves_a_rows_own_locks_alone_still_reuses_it(store, tmp_path):
+    # Release run 49716246251: a platform upgrade relocked the train, and every row rebuilt on the new receipt digest
+    # though most rows' own locks were unchanged.
+    earlier_run(store, tmp_path)
+    relocked = json.loads(LOCKS_BYTES)
+    for record in relocked["conda"]:
+        if record["scope"]["repository"] == "kvikio" and record["scope"]["platform"] == "linux-aarch64":
+            record["sha256"] = record["closure_sha256"] = "e" * 64
+    for record in relocked["wheel"]:
+        record["sha256"] = "e" * 64
+    matrices, reused, outcomes, _ = run_plan(tmp_path, train_sha256=relocked_train(store, relocked))
+    assert reused == ["rapids-logger--conda-cpp-build"]  # noqa: S101
+    assert {(job, row) for job, row, outcome in outcomes if not outcome.startswith("reused")} == {  # noqa: S101
+        ("kvikio--cpp-build", "13.4.3, 3.12, arm64")
+    }
+    assert [row["ARCH"] for row in matrices["kvikio--cpp-build"]["include"]] == ["arm64"]  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    ("change", "stored", "message"),
+    [
+        # A receipt unlike the one the store fixture already holds for TRAIN, so only this train's staging counts.
+        (lambda locks: {**locks, "release_blockers": []}, False, "locks receipt is missing"),
+        (lambda locks: {**locks, "release_blockers": []}, b"{}", "does not match the release train"),
+        (lambda locks: {**locks, "conda": locks["conda"][1:]}, None, "exactly one build and one host Conda lock"),
+        (lambda locks: b"not json", None, "locks receipt is not JSON"),
+        (lambda locks: b"[]", None, "locks receipt is not an object"),
+    ],
+)
+def test_a_missing_bad_or_incomplete_locks_receipt_stops_the_plan(store, tmp_path, change, stored, message):
+    digest = relocked_train(store, change(json.loads(LOCKS_BYTES)), stored=stored)
+    with pytest.raises(reuse_plan.PlanError, match=message):
+        run_plan(tmp_path, train_sha256=digest)
+    assert not list(store.glob(f"train-state/{digest}/*/reuse-bindings/**/*.json"))  # noqa: S101
 
 
 def test_a_row_without_a_digest_pinned_image_builds(store, tmp_path):
@@ -924,6 +1013,7 @@ def test_the_summary_says_when_tooling_is_out_of_the_keys(store, tmp_path):
     development = {**TRAIN, "candidate_build_policy": {"sccache": True, "tooling_in_reuse_keys": False}}
     digest = train_digest(development)
     put(store, f"train-state/{digest}/release-train.json", json.dumps({**development, "train_sha256": digest}).encode())
+    put(store, f"train-state/{digest}/inputs/locks/index.json", LOCKS_BYTES)
     put(
         store,
         f"train-state/{digest}/scheduler-state.json",

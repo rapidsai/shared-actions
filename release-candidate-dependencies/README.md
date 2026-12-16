@@ -67,6 +67,15 @@ it installs (`upstream_selection.py`, by their catalog sha256, which setup
 checks every download against) and its runtime image. Nothing bound to one run
 or one train is in it.
 
+A package row's key holds the lock records it can read, not the digest of the
+train's whole locks receipt (`row_key_inputs.py row-locks`): the bootstrap tool
+packages, its repository's Conda build and host locks for its platform and CUDA
+version (Conda rows), and its wheel lock (wheel rows, and Maven rows with a
+Python). Relocking a train keeps a row's key unless one of those records
+changed. Setup passes the sections it actually read and fails if the row's
+family does not cover one; the reuse plan reads the train's staged receipt and
+checks it against the train's digest before computing the same records.
+
 A rapidsai/docker image row (`container:rapids-docker`) runs in no candidate image: it is built on the runner from
 the train's conda packages and the frozen `integration` source. Such a row passes its matrix row as `row-matrix`
 and is keyed from that row, the producer commit, its build, the train's tooling, its build inputs (which must name

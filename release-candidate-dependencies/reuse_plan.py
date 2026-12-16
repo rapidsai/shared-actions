@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
-from row_key_inputs import build_inputs, image_inputs, image_key, image_refresh, upstream_document
+from row_key_inputs import build_inputs, image_inputs, image_key, image_refresh, row_locks, upstream_document
 from row_reuse import HEX64, S3, SAFE, Miss, _canonical, _completed, _json, _verify, bind_reuse, find_reuse
 from row_reuse_key import DEVELOPMENT_TOOLING
 from s3_boto import Boto3S3
@@ -186,6 +186,33 @@ def _load_train(s3: S3, prefix: str, train_sha256: str, workspace: Path) -> tupl
     return json.loads(data), path
 
 
+def _load_locks(s3: S3, prefix: str, train_sha256: str, train: dict[str, Any]) -> dict[str, Any]:
+    """The train's locks receipt, as dependency setup downloads and checks it, for each row's lock records."""
+    receipt = (train.get("input_receipts") or {}).get("locks")
+    path = receipt.get("path") if isinstance(receipt, dict) else None
+    sha256 = receipt.get("sha256") if isinstance(receipt, dict) else None
+    if (
+        not isinstance(path, str)
+        or not path
+        or path.startswith("/")
+        or ".." in path
+        or not HEX64.fullmatch(str(sha256))
+    ):
+        raise PlanError("the release train contains an unsafe locks receipt reference")
+    data = s3.get(f"{prefix}/{train_sha256}/inputs/{path}")
+    if data is None:
+        raise PlanError("the train's locks receipt is missing from the candidate store")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise PlanError("the stored locks receipt does not match the release train")
+    try:
+        locks = json.loads(data)
+    except json.JSONDecodeError as error:
+        raise PlanError(f"the train's locks receipt is not JSON: {error}") from error
+    if not isinstance(locks, dict):
+        raise PlanError("the train's locks receipt is not an object")
+    return locks
+
+
 def _require_bound(s3: S3, prefix: str, train_sha256: str, run_id: str, jobs: list[dict[str, Any]]) -> None:
     """Every repository must be bound to this run, or setup would read references the plan can't see."""
     data = s3.get(f"{prefix}/{train_sha256}/scheduler-state.json")
@@ -237,6 +264,7 @@ def _row_key(
     row: dict[str, str],
     train: dict[str, Any],
     build: dict[str, Any],
+    locks: dict[str, Any],
     records: list[dict[str, Any]],
     image_map: dict[str, str],
     workspace: Path,
@@ -254,6 +282,18 @@ def _row_key(
     directory = Path(tempfile.mkdtemp(dir=workspace))
     (directory / "build-inputs.json").write_text(json.dumps(build))
     (directory / "upstream-inputs.json").write_text(json.dumps(upstream_document(selected)))
+    try:
+        own_locks = row_locks(
+            locks,
+            repository=job["repository"],
+            family=job["family"],
+            arch=row["ARCH"],
+            cuda_version=row["CUDA_VER"],
+            python_version=row["PY_VER"],
+        )
+    except ValueError as error:
+        raise PlanError(f"{job['id']}: {error}") from error
+    (directory / "row-locks.json").write_text(json.dumps(own_locks))
     producer_sha = (train.get("source_revisions") or {}).get(job["project"])
     if not isinstance(producer_sha, str) or _SHA.fullmatch(producer_sha) is None:
         raise PlanError(f"{job['id']}: the train has no source revision for {job['project']}")
@@ -288,6 +328,8 @@ def _row_key(
             str(directory / "build-inputs.json"),
             "--upstream-inputs",
             str(directory / "upstream-inputs.json"),
+            "--row-locks",
+            str(directory / "row-locks.json"),
             "--output",
             str(directory / "row-reuse-key.json"),
         ],
@@ -600,6 +642,11 @@ def plan(
         raise PlanError("invalid train digest, run id or run attempt")
     every_job = _validate_manifest(manifest)
     train, train_path = _load_train(s3, train_prefix, train_sha256, workspace)
+    locks = (
+        _load_locks(s3, train_prefix, train_sha256, train)
+        if any(job["family"] != "container" for job in every_job)
+        else {}
+    )
     if not isinstance(s3, PlanningStore):
         _require_bound(s3, train_prefix, train_sha256, run_id, every_job)
     recorded: list[dict[str, Any]] = decisions if decisions is not None else []
@@ -699,6 +746,7 @@ def plan(
                                 row,
                                 train,
                                 build,
+                                locks,
                                 image_map,
                                 workspace,
                                 context,
@@ -714,7 +762,9 @@ def plan(
                 rows[job["id"]] = rows.get(job["id"], []) + [
                     (
                         row,
-                        pool.submit(_decide_row, s3, job, row, train, build, records, image_map, workspace, context),
+                        pool.submit(
+                            _decide_row, s3, job, row, train, build, locks, records, image_map, workspace, context
+                        ),
                         False,
                     )
                     for row in rest
@@ -803,6 +853,7 @@ def _decide_row(
     row: dict[str, str],
     train: dict[str, Any],
     build: dict[str, Any],
+    locks: dict[str, Any],
     records: list[dict[str, Any]],
     image_map: dict[str, str],
     workspace: Path,
@@ -810,7 +861,7 @@ def _decide_row(
 ) -> tuple[list[dict[str, Any]] | None, str, dict[str, Any]]:
     """Compute one row's key, look it up and bind a hit; return (references, outcome, hit) or (None, its cause, {})."""
     started = time.monotonic()
-    computed = _row_key(job, row, train, build, records, image_map, workspace)
+    computed = _row_key(job, row, train, build, locks, records, image_map, workspace)
     if computed is None:
         return None, "no reuse key", {}
     key, key_record = computed
@@ -856,6 +907,7 @@ def _cascaded_row(
     row: dict[str, str],
     train: dict[str, Any],
     build: dict[str, Any],
+    locks: dict[str, Any],
     image_map: dict[str, str],
     workspace: Path,
     context: dict[str, str],
@@ -867,7 +919,7 @@ def _cascaded_row(
     own changed since an earlier build of it. A build that was verified but whose run never completed counts here;
     reuse can take it (row_reuse.py), though the cause report compares with completed builds only.
     """
-    computed = _row_key(job, row, train, build, [], image_map, workspace)
+    computed = _row_key(job, row, train, build, locks, [], image_map, workspace)
     if computed is None:
         return "no reuse key", False
     current = computed[1]
@@ -1327,6 +1379,7 @@ def decide_job(
     if not isinstance(include, list) or not include or any(row not in job["matrix"]["include"] for row in include):
         raise PlanError(f"{job_id}: the rows to decide must be a non-empty subset of its matrix")
     train, train_path = _load_train(s3, train_prefix, train_sha256, workspace)
+    locks = _load_locks(s3, train_prefix, train_sha256, train)
     _require_bound(s3, train_prefix, train_sha256, run_id, [job])
     records = _run_catalog_records(
         s3,
@@ -1349,7 +1402,10 @@ def decide_job(
     missed, outcomes = [], []
     with ThreadPoolExecutor(max_workers=_workers()) as pool:
         futures = [
-            (row, pool.submit(_decide_row, s3, job, row, train, build, records, image_map, workspace, context))
+            (
+                row,
+                pool.submit(_decide_row, s3, job, row, train, build, locks, records, image_map, workspace, context),
+            )
             for row in include
         ]
         for row, future in futures:

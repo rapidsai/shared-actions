@@ -105,6 +105,117 @@ def build_inputs(train: dict[str, Any], source_inputs: dict[str, Any]) -> dict[s
     }
 
 
+# The sections of the train's locks receipt each family of package row may read in dependency setup: the bootstrap
+# tools whenever it prepares a Conda channel, a Conda row's lock metapackages (its repository's build and host locks)
+# and the wheel lock a wheel row, or a Maven row with a Python, takes as its constraints. Container rows (CI images and
+# runner-built images) are keyed without per-row locks; any other family has none and fails.
+_ROW_LOCK_SECTIONS = {
+    "conda": ("bootstrap_conda", "conda"),
+    "wheel": ("wheel",),
+    "maven": ("bootstrap_conda", "wheel"),
+    "docs": ("bootstrap_conda",),
+}
+_CONDA_PLATFORMS = {"amd64": "linux-64", "x86_64": "linux-64", "arm64": "linux-aarch64", "aarch64": "linux-aarch64"}
+_WHEEL_PLATFORMS = {
+    "amd64": "x86_64-manylinux_2_28",
+    "x86_64": "x86_64-manylinux_2_28",
+    "arm64": "aarch64-manylinux_2_28",
+    "aarch64": "aarch64-manylinux_2_28",
+}
+_CUDA_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*\Z")
+
+
+def _lock_records(receipt: dict[str, Any], section: str) -> list[dict[str, Any]]:
+    records = receipt.get(section)
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise ValueError(f"the locks receipt's {section} must be a list of records")
+    for record in records:
+        if not isinstance(record.get("path"), str) or not _SHA256.fullmatch(str(record.get("sha256"))):
+            raise ValueError(f"a {section} lock record has no path or no sha256")
+    return records
+
+
+def _cuda_scope_matches(scope: Any, requested: str) -> bool:
+    """select_conda_lock.py's rule: a lock's CUDA scope matches at the precision it records."""
+    if not isinstance(scope, str) or _CUDA_VERSION.fullmatch(scope) is None:
+        return False
+    scope_parts, requested_parts = scope.split("."), requested.split(".")
+    return len(scope_parts) <= len(requested_parts) and scope_parts == requested_parts[: len(scope_parts)]
+
+
+def _canonical_order(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(records, key=lambda record: json.dumps(record, sort_keys=True))
+
+
+def row_locks(
+    receipt: dict[str, Any],
+    *,
+    repository: str,
+    family: str,
+    arch: str,
+    cuda_version: str,
+    python_version: str,
+    reads: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
+    """The records of the train's locks receipt one package row may read, whole and in a canonical order.
+
+    A row's key holds these instead of the whole receipt's digest, so relocking another repository, platform, CUDA
+    major or Python, or a wheel lock a Conda row never reads, keeps the row's key (release run 49716246251 rebuilt every
+    row after a platform upgrade relocked the train). Each record is kept whole, closure digests included, so any
+    change to a lock the row reads changes its key.
+
+    The records are chosen from the row alone (its repository, family, architecture, CUDA version and Python), so the
+    reuse plan computes them before the row runs. Dependency setup passes ``reads``, the sections it actually read;
+    a section the row's family doesn't cover is an error, never a key that leaves it out.
+    """
+    sections = _ROW_LOCK_SECTIONS.get(family)
+    if sections is None:
+        raise ValueError(f"family {family!r} has no per-row locks; only {', '.join(_ROW_LOCK_SECTIONS)} rows do")
+    uncovered = sorted(set(reads) - set(sections))
+    if uncovered:
+        raise ValueError(f"a {family} row reads {', '.join(uncovered)} locks its key would not cover")
+    if arch not in _CONDA_PLATFORMS:
+        raise ValueError(f"unsupported candidate architecture {arch!r}")
+    if not isinstance(cuda_version, str) or _CUDA_VERSION.fullmatch(cuda_version) is None:
+        raise ValueError(f"invalid CUDA version {cuda_version!r}")
+    if not isinstance(receipt, dict):
+        raise ValueError("the locks receipt must be an object")
+    locks: dict[str, Any] = {"schema_version": 1, "bootstrap_conda": [], "conda": [], "wheel": []}
+    if "bootstrap_conda" in sections:
+        bootstrap = _lock_records(receipt, "bootstrap_conda")
+        if not bootstrap:
+            raise ValueError("the locks receipt has no bootstrap tools for a row that may prepare a Conda channel")
+        locks["bootstrap_conda"] = _canonical_order(bootstrap)
+    if "conda" in sections:
+        name, platform = repository.rsplit("/", 1)[-1], _CONDA_PLATFORMS[arch]
+        selected = [
+            record
+            for record in _lock_records(receipt, "conda")
+            if isinstance(record.get("scope"), dict)
+            and record["scope"].get("repository") == name
+            and record["scope"].get("platform") == platform
+            and _cuda_scope_matches(record["scope"].get("cuda"), cuda_version)
+        ]
+        environments = sorted(str(record["scope"].get("environment")) for record in selected)
+        if environments != ["build", "host"]:
+            raise ValueError(
+                f"the locks receipt must hold exactly one build and one host Conda lock for {name} "
+                f"({platform}, CUDA {cuda_version}); found {environments}"
+            )
+        locks["conda"] = _canonical_order(selected)
+    if "wheel" in sections and python_version:
+        scope = {"platform": _WHEEL_PLATFORMS[arch], "cuda": cuda_version.split(".", 1)[0], "python": python_version}
+        selected = [record for record in _lock_records(receipt, "wheel") if record.get("scope") == scope]
+        if len(selected) != 1:
+            raise ValueError(f"the locks receipt must hold exactly one wheel lock for {scope}; found {len(selected)}")
+        locks["wheel"] = selected
+    elif "wheel" in reads:
+        raise ValueError(f"a {family} row without a Python reads a wheel lock its key would not cover")
+    if family == "wheel" and not python_version:
+        raise ValueError("a wheel row needs a Python version to select its wheel lock")
+    return locks
+
+
 _IMAGE_REPOSITORIES = ("ci-conda", "ci-wheel")
 _VARIANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _PINNED_BASE = re.compile(r"docker\.io/[a-z0-9._/-]+:[A-Za-z0-9._-]{1,128}@sha256:[0-9a-f]{64}\Z")
@@ -196,6 +307,18 @@ def main(argv: list[str] | None = None) -> int:
     version_parser.add_argument("--train", required=True, type=Path)
     upstream = commands.add_parser("upstream")
     upstream.add_argument("--selected", required=True, type=Path)
+    locks = commands.add_parser("row-locks", help="Print the lock records a package row reads.")
+    locks.add_argument("--locks", required=True, type=Path, help="The train's locks receipt, already verified.")
+    for name in ("repository", "family", "arch", "cuda-version"):
+        locks.add_argument(f"--{name}", required=True)
+    locks.add_argument("--python-version", default="")
+    locks.add_argument(
+        "--reads",
+        action="append",
+        default=[],
+        choices=sorted({section for sections in _ROW_LOCK_SECTIONS.values() for section in sections}),
+        help="A receipt section the row read; repeat for each.",
+    )
     image = commands.add_parser("image-inputs", help="Print an image row's inputs, or nothing without base digests.")
     image.add_argument("--train", required=True, type=Path)
     image.add_argument("--image-row", required=True, help="The image matrix row, as JSON.")
@@ -203,6 +326,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "build-inputs":
             _write(build_inputs(json.loads(args.train.read_text()), json.loads(args.source_inputs.read_text())))
+        elif args.command == "row-locks":
+            _write(
+                row_locks(
+                    json.loads(args.locks.read_text()),
+                    repository=args.repository,
+                    family=args.family,
+                    arch=args.arch,
+                    cuda_version=args.cuda_version,
+                    python_version=args.python_version,
+                    reads=args.reads,
+                )
+            )
         elif args.command == "versions":
             _write(versions(json.loads(args.train.read_text())))
         elif args.command == "image-inputs":

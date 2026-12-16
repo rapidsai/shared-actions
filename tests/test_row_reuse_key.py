@@ -54,9 +54,29 @@ def dependency(sha="7", digest="8"):
     }
 
 
-def compute(tmp_path, *, inputs=None, deps=None, **overrides):
+def row_locks(sha="c"):
+    """row_key_inputs.py's row-locks document for a Conda row: the bootstrap tools and its build and host locks."""
+    return {
+        "schema_version": 1,
+        "bootstrap_conda": [
+            {"package": "rapids-build-backend", "path": "bootstrap-channel/noarch/b.conda", "sha256": "a" * 64}
+        ],
+        "conda": [
+            {
+                "scope": {"repository": "kvikio", "platform": "linux-64", "cuda": "12", "environment": environment},
+                "path": f"locks/{environment}-constraints.txt",
+                "sha256": sha * 64,
+            }
+            for environment in ("build", "host")
+        ],
+        "wheel": [],
+    }
+
+
+def compute(tmp_path, *, inputs=None, deps=None, locks=None, **overrides):
     (tmp_path / "build-inputs.json").write_text(json.dumps(inputs or build_inputs()))
     (tmp_path / "upstream-inputs.json").write_text(json.dumps(deps or upstream(dependency())))
+    (tmp_path / "row-locks.json").write_text(json.dumps(locks or row_locks()))
     arguments = {
         "producer-repository": "rapidsai/kvikio",
         "producer-sha": "a" * 40,
@@ -69,6 +89,7 @@ def compute(tmp_path, *, inputs=None, deps=None, **overrides):
         "runtime-image": IMAGE,
         "build-inputs": str(tmp_path / "build-inputs.json"),
         "upstream-inputs": str(tmp_path / "upstream-inputs.json"),
+        "row-locks": str(tmp_path / "row-locks.json"),
         "output": str(tmp_path / "row-reuse-key.json"),
         "row-entrypoint": "conda-cpp-build-release",
         "row-identity": json.dumps(ROW_IDENTITY),
@@ -139,6 +160,66 @@ def key(tmp_path, name, **overrides):
 )
 def test_every_input_that_decides_the_output_changes_the_key(tmp_path, change):
     assert key(tmp_path, "base") != key(tmp_path, "changed", **change)  # noqa: S101
+
+
+# Release run 49716246251: a relock that changed only locks this row never reads (another repository's closures, the
+# wheel locks) changed the train's locks receipt, and with it every row's key.
+def test_the_key_holds_the_rows_own_locks_not_the_trains_locks_receipt(tmp_path):
+    result, output = compute(tmp_path)
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    document = json.loads(output.read_bytes())
+
+    assert document["row_locks"] == row_locks()  # noqa: S101
+    assert document["build_inputs"]["train_inputs"] == {"variant_receipt_sha256": "5" * 64}  # noqa: S101
+
+
+def test_a_new_locks_receipt_with_the_same_row_locks_keeps_the_key(tmp_path):
+    relocked = build_inputs(train_inputs={"lock_receipt_sha256": "e" * 64, "variant_receipt_sha256": "5" * 64})
+
+    assert key(tmp_path, "base") == key(tmp_path, "relocked", inputs=relocked)  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    "locks",
+    [
+        row_locks(sha="e"),
+        {**row_locks(), "bootstrap_conda": [{**row_locks()["bootstrap_conda"][0], "sha256": "e" * 64}]},
+        {**row_locks(), "wheel": [{"scope": {}, "path": "w", "sha256": "e" * 64}]},
+    ],
+)
+def test_a_change_to_the_rows_own_locks_changes_the_key(tmp_path, locks):
+    assert key(tmp_path, "base") != key(tmp_path, "changed", locks=locks)  # noqa: S101
+
+
+@pytest.mark.parametrize("value", [None, "missing", "not json", "[]", '{"schema_version": 2}'])
+def test_a_package_row_without_valid_row_locks_fails(tmp_path, value):
+    overrides = {"row-locks": None} if value is None else {"row-locks": str(tmp_path / value.replace(" ", "-"))}
+    if value not in (None, "missing"):
+        (tmp_path / value.replace(" ", "-")).write_text(value)
+    result, output = compute(tmp_path, **overrides)
+
+    assert result.returncode != 0  # noqa: S101
+    assert "row locks" in result.stderr  # noqa: S101
+    assert not output.exists()  # noqa: S101
+
+
+def test_a_package_row_that_names_no_build_needs_no_row_locks(tmp_path):
+    # Candidate test jobs run setup without a release entrypoint; they get no key, so they read no row locks.
+    result, output = compute(tmp_path, **{"row-entrypoint": None, "row-identity": None, "row-locks": None})
+
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert result.stdout == ""  # noqa: S101
+    assert not output.exists()  # noqa: S101
+
+
+def test_candidate_setup_passes_the_rows_locks_from_what_it_read():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    locks = setup.index('row_key_inputs.py" row-locks')
+    assert setup.index('wheel_constraint="$(bash') < locks < setup.index('row_reuse_key.py" \\')  # noqa: S101
+    assert '--locks "${lock_source}"' in setup[locks:]  # noqa: S101
+    assert '${row_locks_file:+--row-locks "${row_locks_file}"}' in setup  # noqa: S101
+    for read in ("--reads bootstrap_conda", "--reads conda", "--reads wheel"):
+        assert read in setup[:locks]  # noqa: S101
 
 
 def test_identity_key_order_does_not_change_the_key(tmp_path):
@@ -278,6 +359,7 @@ def image_compute(tmp_path, *, inputs=None, row=None, **overrides):
         "row-entrypoint": "ci-images-build-release",
         "row-identity": json.dumps({"rapids-version": "26.12"}),
         "image-row": json.dumps(row or IMAGE_ROW),
+        "row-locks": None,
         **overrides,
     }
     return compute(tmp_path, inputs=inputs or image_inputs(), deps=upstream(), **arguments)
@@ -359,6 +441,7 @@ def test_an_image_row_with_upstream_packages_fails(tmp_path):
         "cuda-version": "13.4.3",
         "runtime-image": None,
         "image-row": json.dumps(IMAGE_ROW),
+        "row-locks": None,
     }
     result, output = compute(tmp_path, inputs=image_inputs(), deps=upstream(dependency()), **arguments)
     assert result.returncode != 0  # noqa: S101
@@ -369,10 +452,32 @@ def test_an_image_row_with_upstream_packages_fails(tmp_path):
 def test_a_container_row_without_an_image_row_still_gets_no_key(tmp_path):
     # The image entrypoint called setup without an image row before 4a; that must keep working.
     result, output = compute(
-        tmp_path, family="container", unit="container:ci-images", **{"runtime-image": None}, deps=upstream()
+        tmp_path,
+        family="container",
+        unit="container:ci-images",
+        **{"runtime-image": None, "row-locks": None},
+        deps=upstream(),
     )
     assert result.returncode == 0, result.stderr  # noqa: S101
     assert result.stdout == ""  # noqa: S101
+    assert not output.exists()  # noqa: S101
+
+
+@pytest.mark.parametrize("compute_row", ["image", "docker", "container"])
+def test_a_container_row_refuses_row_locks(tmp_path, compute_row):
+    # Container rows are keyed from their image inputs or the train's whole build inputs, never from per-row locks.
+    locks = tmp_path / "given-row-locks.json"
+    locks.write_text(json.dumps(row_locks()))
+    if compute_row == "image":
+        result, output = image_compute(tmp_path, **{"row-locks": str(locks)})
+    elif compute_row == "docker":
+        result, output = docker_compute(tmp_path, **{"row-locks": str(locks)})
+    else:
+        result, output = compute(
+            tmp_path, family="container", unit="container:ci-images", **{"runtime-image": None}, deps=upstream()
+        )
+    assert result.returncode != 0  # noqa: S101
+    assert "row locks" in result.stderr  # noqa: S101
     assert not output.exists()  # noqa: S101
 
 
@@ -425,6 +530,7 @@ def docker_compute(tmp_path, *, inputs=None, row=None, deps=None, **overrides):
         "row-entrypoint": "docker-images-build-release",
         "row-identity": json.dumps({"sha-pinned": "yes", "rapids-version": "26.12"}),
         "row-matrix": json.dumps(row or DOCKER_ROW),
+        "row-locks": None,
     }
     arguments.update(overrides)
     return compute(tmp_path, inputs=inputs or docker_inputs(), deps=deps or upstream(dependency()), **arguments)

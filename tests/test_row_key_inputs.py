@@ -375,3 +375,289 @@ def test_build_inputs_match_the_release_scripts_reuse_digest(tmp_path, case):
     found = inputs.build_inputs(train, json.loads((tmp_path / "source-inputs.json").read_text()))
     canonical = json.dumps(found, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     assert hashlib.sha256(canonical).hexdigest() == case["build_inputs_sha256"]  # noqa: S101
+
+
+# Per-row locks. Release run 49716246251 (train 99146d05): upgrading the release platform relocked the train, the
+# rebuilt bootstrap tools and a pyparsing release changed the train-wide locks receipt, and every package row of every
+# repository lost its key. A row's key now holds only the lock records that row reads.
+def _conda_lock(repository, platform, cuda, environment, sha):
+    return {
+        "scope": {"repository": repository, "platform": platform, "cuda": cuda, "environment": environment},
+        "path": f"locks/conda/{platform}/cuda-{cuda}/{repository}/{environment}-constraints.txt",
+        "sha256": sha * 64,
+        "closure_path": f"locks/conda/{platform}/cuda-{cuda}/{repository}/{environment}-closure.json",
+        "closure_sha256": sha * 64,
+    }
+
+
+def _wheel_lock(platform, cuda, python, sha):
+    return {
+        "scope": {"platform": platform, "cuda": cuda, "python": python},
+        "path": f"locks/wheel/{platform}/cuda-{cuda}/python-{python}/requirements.txt",
+        "sha256": sha * 64,
+    }
+
+
+def _bootstrap(package, sha):
+    return {"package": package, "path": f"bootstrap-channel/noarch/{package}-1.0-py_0.conda", "sha256": sha * 64}
+
+
+def locks_receipt(**changes):
+    receipt = {
+        "schema_version": 6,
+        "sha256": "0" * 64,
+        "release_blockers": [],
+        "bootstrap_conda": [
+            _bootstrap("rapids-dependency-file-generator", "a"),
+            _bootstrap("rapids-build-backend", "b"),
+        ],
+        "conda": [
+            _conda_lock(repository, platform, cuda, environment, "c")
+            for repository in ("kvikio", "cudf")
+            for platform in ("linux-64", "linux-aarch64")
+            for cuda in ("12", "13")
+            for environment in ("build", "host")
+        ],
+        "wheel": [
+            _wheel_lock(platform, cuda, python, "d")
+            for platform in ("x86_64-manylinux_2_28", "aarch64-manylinux_2_28")
+            for cuda in ("12", "13")
+            for python in ("3.12", "3.13")
+        ],
+    }
+    receipt.update(changes)
+    return receipt
+
+
+def _row(family="conda", **changes):
+    row = {
+        "repository": "rapidsai/kvikio",
+        "family": family,
+        "arch": "amd64",
+        "cuda_version": "12.9.2",
+        "python_version": "3.12",
+    }
+    row.update(changes)
+    return row
+
+
+def _replace(receipt, section, match, **fields):
+    for record in receipt[section]:
+        if match(record):
+            record.update(fields)
+    return receipt
+
+
+def test_a_conda_row_holds_the_bootstrap_tools_and_its_own_conda_locks():
+    locks = inputs.row_locks(locks_receipt(), **_row())
+
+    assert [record["package"] for record in locks["bootstrap_conda"]] == [  # noqa: S101
+        "rapids-build-backend",
+        "rapids-dependency-file-generator",
+    ]
+    assert [record["scope"] for record in locks["conda"]] == [  # noqa: S101
+        {"repository": "kvikio", "platform": "linux-64", "cuda": "12", "environment": environment}
+        for environment in ("build", "host")
+    ]
+    assert locks["wheel"] == []  # noqa: S101
+
+
+def test_a_wheel_row_holds_only_its_wheel_lock():
+    locks = inputs.row_locks(locks_receipt(), **_row("wheel", arch="arm64", cuda_version="13.4.3"))
+
+    assert locks["bootstrap_conda"] == []  # noqa: S101
+    assert locks["conda"] == []  # noqa: S101
+    assert [record["scope"] for record in locks["wheel"]] == [  # noqa: S101
+        {"platform": "aarch64-manylinux_2_28", "cuda": "13", "python": "3.12"}
+    ]
+
+
+def test_a_maven_row_holds_the_bootstrap_tools_and_its_wheel_lock_when_it_has_a_python():
+    with_python = inputs.row_locks(locks_receipt(), **_row("maven"))
+    without_python = inputs.row_locks(locks_receipt(), **_row("maven", python_version=""))
+
+    assert len(with_python["bootstrap_conda"]) == 2 and len(with_python["wheel"]) == 1  # noqa: S101
+    assert with_python["conda"] == []  # noqa: S101
+    assert without_python["wheel"] == []  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Another repository relocked.
+        lambda receipt: _replace(
+            receipt, "conda", lambda record: record["scope"]["repository"] == "cudf", sha256="e" * 64
+        ),
+        # The same repository on another architecture or CUDA major.
+        lambda receipt: _replace(
+            receipt, "conda", lambda record: record["scope"]["platform"] == "linux-aarch64", sha256="e" * 64
+        ),
+        lambda receipt: _replace(receipt, "conda", lambda record: record["scope"]["cuda"] == "13", sha256="e" * 64),
+        # A wheel lock a conda row never reads (pyparsing 3.3.3 to 3.3.4 in run 49716246251).
+        lambda receipt: _replace(receipt, "wheel", lambda record: True, sha256="e" * 64),
+        # Fields of the receipt no build reads.
+        lambda receipt: {**receipt, "sha256": "f" * 64, "release_blockers": [{"package": "ucx"}]},
+    ],
+)
+def test_a_change_to_locks_the_row_does_not_read_leaves_its_locks_unchanged(change):
+    assert inputs.row_locks(change(locks_receipt()), **_row()) == inputs.row_locks(locks_receipt(), **_row())  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    ("family", "change"),
+    [
+        ("conda", lambda receipt: _replace(receipt, "bootstrap_conda", lambda record: True, sha256="e" * 64)),
+        (
+            "conda",
+            lambda receipt: _replace(
+                receipt,
+                "conda",
+                lambda record: (
+                    record["scope"]
+                    == {"repository": "kvikio", "platform": "linux-64", "cuda": "12", "environment": "host"}
+                ),
+                closure_sha256="e" * 64,
+            ),
+        ),
+        (
+            "wheel",
+            lambda receipt: _replace(
+                receipt,
+                "wheel",
+                lambda record: record["scope"] == {"platform": "x86_64-manylinux_2_28", "cuda": "12", "python": "3.12"},
+                sha256="e" * 64,
+            ),
+        ),
+        (
+            "maven",
+            lambda receipt: _replace(
+                receipt, "bootstrap_conda", lambda record: True, path="bootstrap-channel/noarch/x.conda"
+            ),
+        ),
+    ],
+)
+def test_a_change_to_a_lock_the_row_reads_changes_its_locks(family, change):
+    changed = inputs.row_locks(change(locks_receipt()), **_row(family))
+    assert changed != inputs.row_locks(locks_receipt(), **_row(family))  # noqa: S101
+
+
+def test_a_docs_row_holds_only_the_bootstrap_tools():
+    locks = inputs.row_locks(locks_receipt(), **_row("docs"), reads=("bootstrap_conda",))
+
+    assert len(locks["bootstrap_conda"]) == 2  # noqa: S101
+    assert locks["conda"] == [] and locks["wheel"] == []  # noqa: S101
+
+
+def test_record_order_in_the_receipt_does_not_change_the_locks():
+    reordered = locks_receipt()
+    for section in ("bootstrap_conda", "conda", "wheel"):
+        reordered[section].reverse()
+
+    assert inputs.row_locks(reordered, **_row()) == inputs.row_locks(locks_receipt(), **_row())  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    ("reads", "row"),
+    [
+        # Setup says what the row actually read; a read its family's locks don't cover must fail, never be unkeyed.
+        (("conda",), _row("wheel")),
+        (("bootstrap_conda",), _row("wheel")),
+        (("conda",), _row("maven")),
+        (("wheel",), _row("conda")),
+        (("wheel",), _row("maven", python_version="")),
+    ],
+)
+def test_a_read_the_rows_locks_do_not_cover_fails(reads, row):
+    with pytest.raises(ValueError, match="reads"):
+        inputs.row_locks(locks_receipt(), **row, reads=reads)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "row", "message"),
+    [
+        (locks_receipt(), _row("container"), "family"),
+        (locks_receipt(), _row("python"), "family"),
+        (locks_receipt(), _row(arch="ppc64le"), "architecture"),
+        # A conda row whose repository has no locks for its scope, or two of one environment.
+        (locks_receipt(), _row(repository="rapidsai/cuml"), "exactly one"),
+        (
+            locks_receipt(conda=[*locks_receipt()["conda"], _conda_lock("kvikio", "linux-64", "12", "host", "9")]),
+            _row(),
+            "exactly one",
+        ),
+        (locks_receipt(wheel=[]), _row("wheel"), "exactly one"),
+        (locks_receipt(bootstrap_conda=[]), _row(), "bootstrap"),
+        (locks_receipt(conda="nope"), _row(), "list"),
+        (locks_receipt(wheel=[{"scope": {}, "path": "p", "sha256": "x"}]), _row("wheel"), "sha256"),
+    ],
+)
+def test_locks_the_row_cannot_be_keyed_from_exactly_fail(receipt, row, message):
+    with pytest.raises(ValueError, match=message):
+        inputs.row_locks(receipt, **row)
+
+
+def test_cli_prints_a_rows_locks(tmp_path):
+    receipt = tmp_path / "locks-receipt.json"
+    receipt.write_text(json.dumps(locks_receipt()))
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "row-locks",
+            "--locks",
+            str(receipt),
+            "--repository",
+            "rapidsai/kvikio",
+            "--family",
+            "conda",
+            "--arch",
+            "amd64",
+            "--cuda-version",
+            "12.9.2",
+            "--python-version",
+            "3.12",
+            "--reads",
+            "bootstrap_conda",
+            "--reads",
+            "conda",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert json.loads(result.stdout) == inputs.row_locks(locks_receipt(), **_row())  # noqa: S101
+
+
+def test_cli_refuses_a_read_the_rows_locks_do_not_cover(tmp_path):
+    receipt = tmp_path / "locks-receipt.json"
+    receipt.write_text(json.dumps(locks_receipt()))
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "row-locks",
+            "--locks",
+            str(receipt),
+            "--repository",
+            "rapidsai/kvikio",
+            "--family",
+            "wheel",
+            "--arch",
+            "amd64",
+            "--cuda-version",
+            "12.9.2",
+            "--python-version",
+            "3.12",
+            "--reads",
+            "conda",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0  # noqa: S101
+    assert "reads" in result.stderr  # noqa: S101
+    assert result.stdout == ""  # noqa: S101

@@ -13,6 +13,11 @@ and the image map, since the row's own image is already in the key. Every other 
 new input is covered unless it is excluded here on purpose. A row whose image is not a digest-pinned candidate
 image, or that names no build, gets no key and is never indexed or reused.
 
+A package row's key holds its own lock records (``row_locks``, from row_key_inputs.py's ``row-locks``: the bootstrap
+tools, its repository's build and host Conda locks for its platform and CUDA, its wheel lock), not the digest of the
+train's whole locks receipt, which is removed from its build inputs. Relocking leaves a row's key alone unless a lock
+the row reads changed (release run 49716246251 rebuilt every row after a platform upgrade relocked the train).
+
 A candidate CI image row (family ``container``, plans/per-row-reuse.md, 4a) runs in no candidate image and consumes
 no upstream packages. Its key holds the ci-imgs commit, its matrix row (``image_row``; ``row.image`` names it, so the
 upload's per-row history tells ci-conda and ci-wheel apart), the build, the tooling and row_key_inputs.py's image
@@ -80,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--build-inputs", required=True)
     parser.add_argument("--upstream-inputs", required=True)
+    parser.add_argument(
+        "--row-locks",
+        default="",
+        help="A package row's lock records (row_key_inputs.py row-locks); required for every non-container row.",
+    )
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
 
@@ -123,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("the row identity's values must be scalars, as with: values are")
         build = {"entrypoint": args.row_entrypoint, "identity": identity}
 
+    if args.family == "container":
+        if args.row_locks:
+            raise SystemExit("a container row is keyed without row locks")
+    elif args.row_entrypoint and not args.row_locks:
+        # Only a row that names its build gets a key; setup computes row locks for exactly those rows.
+        raise SystemExit("a package row's key needs its row locks (--row-locks)")
     if args.image_row:
         if args.row_matrix:
             raise SystemExit("a row matrix is only for a runner-built container row, not an image row")
@@ -140,6 +156,9 @@ def main(argv: list[str] | None = None) -> int:
     if build is None:
         print("no reuse key: the row names no build (entrypoint and inputs)", file=sys.stderr)
         return 0
+    row_locks = _load(args.row_locks, "row locks")
+    if not all(isinstance(row_locks.get(section), list) for section in ("bootstrap_conda", "conda", "wheel")):
+        raise SystemExit("row locks must list the row's bootstrap_conda, conda and wheel lock records")
     record = {
         "schema_version": 1,
         "producer": {"repository": args.producer_repository, "sha": args.producer_sha},
@@ -152,11 +171,25 @@ def main(argv: list[str] | None = None) -> int:
         },
         "build": build,
         "implementation_revisions": revisions if tooling_in_keys else DEVELOPMENT_TOOLING,
-        "build_inputs": build_inputs,
+        "build_inputs": _without_locks_receipt(build_inputs),
+        "row_locks": row_locks,
         "upstream": sorted(dependencies, key=lambda item: json.dumps(item, sort_keys=True)),
         "runtime_image": args.runtime_image,
     }
     return _write(record, args.output)
+
+
+def _without_locks_receipt(build_inputs: dict) -> dict:
+    """The build inputs without the train-wide locks receipt digest: a package row's key holds its own lock records.
+
+    The receipt changes whenever any lock of the train does (release run 49716246251 relocked every repository after
+    a platform upgrade and rebuilt every row); the row's own records change only when a lock it reads does.
+    """
+    train_inputs = build_inputs.get("train_inputs")
+    if not isinstance(train_inputs, dict) or not isinstance(train_inputs.get("lock_receipt_sha256"), str):
+        raise SystemExit("candidate build inputs must name the train's locks receipt")
+    rest = {name: value for name, value in train_inputs.items() if name != "lock_receipt_sha256"}
+    return {**build_inputs, "train_inputs": rest}
 
 
 def _write(record: dict, output: str) -> int:

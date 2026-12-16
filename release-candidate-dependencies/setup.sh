@@ -504,6 +504,33 @@ if [[ -n "${image_row}" ]]; then
   python3 "${script_directory}/row_key_inputs.py" image-inputs \
     --train "${workspace}/release-train.json" --image-row "${image_row}" >"${key_build_inputs}"
 fi
+# A package row's key holds the lock records it reads, not the train's whole
+# locks receipt (release run 49716246251 rebuilt every row after a relock that
+# changed none of most rows' locks). row_key_inputs.py chooses them from the row
+# alone, as the reuse plan does; the reads below are what this setup actually
+# read, and one the row's family doesn't cover fails instead of going unkeyed.
+row_locks_file=""
+if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" && -n "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" ]]; then
+  row_lock_reads=()
+  if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
+    row_lock_reads+=(--reads bootstrap_conda)
+    if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" ]]; then
+      row_lock_reads+=(--reads conda)
+    fi
+  fi
+  if [[ -n "${wheel_constraint}" ]]; then
+    row_lock_reads+=(--reads wheel)
+  fi
+  row_locks_file="${workspace}/row-locks.json"
+  python3 "${script_directory}/row_key_inputs.py" row-locks \
+    --locks "${lock_source}" \
+    --repository "${producer_repository}" \
+    --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+    --arch "${RELEASE_CANDIDATE_ARCH}" \
+    --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
+    --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
+    "${row_lock_reads[@]}" >"${row_locks_file}"
+fi
 row_reuse_key=""
 if [[ -s "${key_build_inputs}" ]]; then
   row_reuse_key="$(python3 "${script_directory}/row_reuse_key.py" \
@@ -522,6 +549,7 @@ if [[ -s "${key_build_inputs}" ]]; then
     --row-matrix "${RELEASE_CANDIDATE_ROW_MATRIX:-}" \
     --build-inputs "${key_build_inputs}" \
     --upstream-inputs "${upstream_inputs}" \
+    ${row_locks_file:+--row-locks "${row_locks_file}"} \
     --output "${row_reuse_key_file}")"
 else
   echo "no reuse key: the release train records no base image digests for this image" >&2

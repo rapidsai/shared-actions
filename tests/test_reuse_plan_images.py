@@ -22,6 +22,7 @@ from test_reuse_plan import (  # noqa: E402
     EARLIER,
     IMAGES,
     KVIKIO_JOB,
+    LOCKS_BYTES,
     LOGGER_JOB,
     RUN,
     TRAIN,
@@ -199,6 +200,7 @@ def plan(tmp_path, manifest=MANIFEST, *, train_sha256=CURRENT, image_map=None, s
 def store_train(root, train):
     digest = train_digest(train)
     put(root, f"train-state/{digest}/release-train.json", json.dumps({**train, "train_sha256": digest}).encode())
+    put(root, f"train-state/{digest}/inputs/locks/index.json", LOCKS_BYTES)
     put(
         root,
         f"train-state/{digest}/scheduler-state.json",

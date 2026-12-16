@@ -574,11 +574,13 @@ def _locks_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | Non
     return "locks changed" if now != then else None
 
 
-def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | None = None) -> str | None:
+def _cause(
+    current: dict[str, Any], previous: dict[str, Any], *, skip_upstream: bool = False, skip_image: bool = False
+) -> str | None:
     """Every input that differs from the row's previous build, in the order a reader would look for them.
 
-    ``upstream`` names an upstream row that builds in this run: the row's upstream packages aren't known yet, so that
-    row is the upstream cause, after tooling and the CI image.
+    ``skip_upstream`` leaves out the upstream packages, which aren't known while an upstream row builds in this run;
+    ``skip_image`` leaves out the CI image, which has no digest while it builds in this run. _miss_cause names those.
     """
     causes: list[str] = []
     now, then = current.get("implementation_revisions") or {}, previous.get("implementation_revisions") or {}
@@ -594,7 +596,7 @@ def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | No
     ]
     if tools:
         causes.append(f"tooling: {', '.join(tools)}")
-    if current.get("runtime_image") != previous.get("runtime_image"):
+    if not skip_image and current.get("runtime_image") != previous.get("runtime_image"):
         causes.append(f"CI image: {_short(previous.get('runtime_image'))} → {_short(current.get('runtime_image'))}")
     now_bases = (current.get("build_inputs") or {}).get("base_images") or {}
     then_bases = (previous.get("build_inputs") or {}).get("base_images") or {}
@@ -606,9 +608,7 @@ def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | No
                 causes.append(f"base image: {argument} {then_tag} → {now_tag}")
             else:
                 causes.append(f"base image: {argument} {_short(then_base)} → {_short(now_base)}")
-    if upstream is not None:
-        causes.append(upstream)
-    else:
+    if not skip_upstream:
         now_upstream, then_upstream = _upstream_by_repository(current), _upstream_by_repository(previous)
         causes.extend(
             f"upstream: {repository} changed"
@@ -663,35 +663,41 @@ def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | No
 
 
 def _miss_cause(
-    s3: S3, job: dict[str, Any], record: dict[str, Any], context: dict[str, str], upstream: str | None = None
+    s3: S3,
+    job: dict[str, Any],
+    record: dict[str, Any],
+    context: dict[str, str],
+    cascade: str | None = None,
+    *,
+    skip_upstream: bool = False,
+    skip_image: bool = False,
 ) -> str:
     """Why a row that missed builds, compared with the newest earlier build of it, and naming that build.
 
     The newest build is the comparison whether or not its run completed: release run 49716246251 compared with an
     older completed build and blamed a gha-tools bump the row's newest build already had, when only its locks had
-    changed. If the newest build had the same inputs, the newest completed build is named as well.
+    changed. If the newest build had the same inputs, the newest completed build is named as well. ``cascade`` names
+    what builds in this run before the row (its CI image or an upstream row); it comes after the row's own changes,
+    which are compared without the inputs that cascade leaves unknown.
     """
+    skips = {"skip_upstream": skip_upstream, "skip_image": skip_image}
+    tail = f"; {cascade}" if cascade else ""
     latest = _previous_build(s3, job, record, context, completed_only=False)
     if latest is None:
-        return upstream or "no earlier build of this row"
+        return cascade or "no earlier build of this row"
     then, run, attempt = latest
-    cause = _cause(record, then, upstream)
-    if upstream is not None and cause == upstream:
-        return upstream
-    if upstream is not None and cause is not None and cause.endswith(f"; {upstream}"):
-        # The comparison names the row's own changes; the upstream row building is this run's, not that build's.
-        return f"{cause.removesuffix(f'; {upstream}')} (since run {run}.{attempt}); {upstream}"
+    cause = _cause(record, then, **skips)
     if cause is not None:
-        return f"{cause} (since run {run}.{attempt})"
+        return f"{cause} (since run {run}.{attempt}){tail}"
     completed = _previous_build(s3, job, record, context)
     if completed is not None and completed[1:] != (run, attempt):
-        older = _cause(record, completed[0], upstream)
-        if older is not None and older != upstream:
+        older = _cause(record, completed[0], **skips)
+        if older is not None:
             return (
                 f"{older} (since run {completed[1]}.{completed[2]}; run {run}.{attempt} had the same inputs "
-                "but could not be reused)"
+                f"but could not be reused){tail}"
             )
-    return upstream or f"the earlier build in run {run}.{attempt} could not be reused"
+    return cascade or f"the earlier build in run {run}.{attempt} could not be reused"
 
 
 def _label(row: dict[str, str]) -> str:
@@ -811,9 +817,26 @@ def plan(
                 build = build_inputs(train, _source_inputs(train_path, job["unit"], workspace))
                 waiting = [row for row in job["matrix"]["include"] if row["candidate_image_key"] in building_images]
                 if waiting:
-                    # Its image has no digest until it is built: the row can't be keyed, so its image is its cause.
+                    # Its image has no digest until it is built, so the row can't be looked up: it names its own
+                    # changes since its newest build, then its image.
                     rows[job["id"]] = [
-                        (row, _done(f"CI image: {row['candidate_image_key']} builds"), True) for row in waiting
+                        (
+                            row,
+                            pool.submit(
+                                _image_waiting_row,
+                                s3,
+                                job,
+                                row,
+                                train,
+                                build,
+                                locks,
+                                image_map,
+                                workspace,
+                                context,
+                            ),
+                            True,
+                        )
+                        for row in waiting
                     ]
                 rest = [row for row in job["matrix"]["include"] if row not in waiting]
                 if building:
@@ -1007,12 +1030,43 @@ def _cascaded_row(
     )
     if previous is None:
         return "no earlier build of this row", False
-    return _miss_cause(s3, job, current, context, upstream), _own_cause(current, previous[0]) is None
+    return (
+        _miss_cause(s3, job, current, context, upstream, skip_upstream=True),
+        _own_cause(current, previous[0]) is None,
+    )
+
+
+def _image_waiting_row(
+    s3: S3,
+    job: dict[str, Any],
+    row: dict[str, str],
+    train: dict[str, Any],
+    build: dict[str, Any],
+    locks: dict[str, Any],
+    image_map: dict[str, str],
+    workspace: Path,
+    context: dict[str, str],
+) -> tuple[str, bool]:
+    """Why a row whose CI image builds in this run builds: its own changes, if any, then that image.
+
+    Planning run 49817384528 rebuilt its images for a tooling change and named only the image on every package row,
+    though the same tooling and lock changes would have rebuilt each row with the old image. The row is keyed with a
+    stand-in digest for its image and no upstream packages, only to compare its other inputs; the image and the
+    upstream packages are left out of the comparison. It may not be reused in this run: its image changed.
+    """
+    key = row["candidate_image_key"]
+    image = f"CI image: {key} builds"
+    stand_in = f"ghcr.io/rapidsai/release-candidates/{key.split(':', 1)[0]}@sha256:{'0' * 64}"
+    computed = _row_key(job, row, train, build, locks, [], {**image_map, key: stand_in}, workspace)
+    if computed is None:
+        return image, False
+    cause = _miss_cause(s3, job, computed[1], context, image, skip_upstream=True, skip_image=True)
+    return cause, False
 
 
 def _own_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | None:
     """The first input of the row's own that differs from an earlier build of it, ignoring its upstream packages."""
-    return _cause({**current, "upstream": previous.get("upstream")}, previous)
+    return _cause(current, previous, skip_upstream=True)
 
 
 def _feeders(

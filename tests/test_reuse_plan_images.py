@@ -26,9 +26,12 @@ from test_reuse_plan import (  # noqa: E402
     LOGGER_JOB,
     RUN,
     TRAIN,
+    changed,
     cli_arguments,
+    current_record,
     earlier_run,
     get,
+    history,
     make_store,
     put,
     train_digest,
@@ -248,6 +251,30 @@ def test_a_changed_base_digest_rebuilds_that_image_and_names_it_on_the_rows_that
     # kvikio waits for rapids-logger's job, so both of its rows build, in their matrix order.
     assert matrices[KVIKIO_JOB["id"]] == KVIKIO_JOB["matrix"]  # noqa: S101
     assert reused == []  # noqa: S101
+
+
+def test_a_row_waiting_on_its_image_also_names_its_own_changes(store, tmp_path):
+    # Planning run 49817384528: the images rebuilt for a tooling change, and every package row said only "CI image: …
+    # builds", though the same tooling change (and its own locks) would have rebuilt the row with the old image too.
+    old = json.loads(json.dumps(TRAIN))
+    old["candidate_image_bases"]["ci-conda:13-amd64"]["CUDA_BASE_IMAGE"] = (
+        "docker.io/nvidia/cuda:13.4.3-base-rockylinux8@sha256:" + "d" * 64
+    )
+    index_image(store, tmp_path, image_rows("amd64")[0], train=old)
+    index_image(store, tmp_path, image_rows("arm64")[0])
+    row = LOGGER_JOB["matrix"]["include"][0]
+    previous = changed(
+        current_record(tmp_path, LOGGER_JOB, row), ("implementation_revisions", "shared-actions"), "9" * 40
+    )
+    previous = changed(previous, ("runtime_image",), IMAGES["ci-conda:13-arm64"])
+    history(store, LOGGER_JOB, row, previous)
+    _, _, outcomes, _ = plan(tmp_path)
+    by_row = {(job, label): outcome for job, label, outcome in outcomes}
+    assert by_row[(LOGGER_JOB["id"], "13.4.3, 3.12, amd64")] == (  # noqa: S101
+        "builds: tooling: shared-actions 9999999 → 4444444 (since run 300.1); CI image: ci-conda:13-amd64 builds"
+    )
+    # A row whose own inputs are unchanged still names only its image, even when its upstream job builds as well.
+    assert by_row[(KVIKIO_JOB["id"], "13.4.3, 3.12, amd64")] == "builds: CI image: ci-conda:13-amd64 builds"  # noqa: S101
 
 
 def test_a_changed_base_tag_is_named_by_its_tag(store, tmp_path):

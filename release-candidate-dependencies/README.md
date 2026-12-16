@@ -100,7 +100,9 @@ the newest earlier build of the row, whether or not that build's run completed,
 in reading order (tooling, CI image, base images, upstream, source, the row's
 own lock records, then build inputs and release-file settings), and the run it
 compares with. If that build had the same inputs but could not be reused, the
-newest completed build is the comparison and both runs are named.
+newest completed build is the comparison and both runs are named. A row whose
+CI image or upstream row builds in this run names its own changes first, then
+that image or row, comparing without the inputs it can't know yet.
 
 The same decision can be made when the train is planned, before its release
 run (`reuse_plan.py --mode train`, run by Create/Update Train at the train's

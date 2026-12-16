@@ -1,0 +1,167 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).parents[1]
+
+
+@pytest.fixture
+def candidate_wrapper(tmp_path):
+    setup = (ROOT / "release-candidate-dependencies/setup.sh").read_text()
+    # Execute the exact wrapper emitted by setup, without cloud provisioning.
+    body = setup.split("cat >\"${tools}/rattler-build\" <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+    wrapper = tmp_path / "rattler-build"
+    wrapper.write_text(body + "\n")
+    original = tmp_path / "original-rattler-build"
+    original.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+    original.chmod(0o755)
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    python = binaries / "python3"
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    variants = tmp_path / "train-variants.yaml"
+    variants.write_text("python:\n  - '3.12'\n")
+    environment = {
+        **os.environ,
+        "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
+        "RAPIDS_CANDIDATE_ORIGINAL_RATTLER_BUILD": str(original),
+        "RAPIDS_CANDIDATE_RECIPE_PATCHER": str(ROOT / "release-candidate-dependencies/patch_recipe.py"),
+        "RAPIDS_CANDIDATE_BUILD_LOCK_PACKAGE": "candidate-build-lock",
+        "RAPIDS_CANDIDATE_HOST_LOCK_PACKAGE": "candidate-host-lock",
+        "RAPIDS_CANDIDATE_RAPIDS_CMAKE_SHA": "a" * 40,
+        "RAPIDS_CANDIDATE_RAPIDS_CMAKE_SOURCE": "/candidate/rapids-cmake-source",
+        "RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG": str(variants),
+    }
+    return wrapper, environment
+
+
+@pytest.mark.parametrize("recipe_is_directory", [True, False], ids=["directory", "file"])
+@pytest.mark.parametrize(
+    "build_number,expected_variant",
+    [("${{ GIT_DESCRIBE_NUMBER }}", ["--variant", "GIT_DESCRIBE_NUMBER=0"]), (7, [])],
+    ids=["git-build-number", "literal-build-number"],
+)
+def test_candidate_build_preserves_frozen_build_number_and_locks(
+    tmp_path, candidate_wrapper, recipe_is_directory, build_number, expected_variant
+):
+    wrapper, environment = candidate_wrapper
+    recipe_directory = tmp_path / "logger recipe"
+    recipe_directory.mkdir()
+    recipe = recipe_directory / "recipe.yaml"
+    recipe.write_text(
+        yaml.safe_dump({"package": {"name": "rapids-logger", "version": "0.3.0"}, "build": {"number": build_number}})
+    )
+    recipe_argument = recipe_directory if recipe_is_directory else recipe
+    arguments = ["build", "--recipe", str(recipe_argument), "--output-dir", str(tmp_path / "output directory")]
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(wrapper), *arguments], env=environment, check=True, capture_output=True, text=True
+    )
+    forwarded = result.stdout.splitlines()
+    patched_argument = Path(forwarded[2])
+    patched_recipe = patched_argument / "recipe.yaml" if recipe_is_directory else patched_argument
+    document = yaml.safe_load(patched_recipe.read_text())
+    expected_arguments = [
+        *arguments[:2],
+        str(patched_argument),
+        *arguments[3:],
+        "--ignore-recipe-variants",
+        "--variant-config",
+        environment["RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG"],
+        *expected_variant,
+    ]
+    if forwarded != expected_arguments:
+        pytest.fail(f"candidate renderer received different build inputs: {forwarded!r}")
+    if document["build"]["number"] != build_number:
+        pytest.fail("candidate recipe changed the producer's build-number expression")
+    if document["requirements"] != {"build": ["candidate-build-lock"], "host": ["candidate-host-lock"]}:
+        pytest.fail("candidate recipe lost its exact dependency locks")
+    if patched_recipe == recipe or yaml.safe_load(recipe.read_text()).get("requirements"):
+        pytest.fail("candidate build modified the original producer recipe")
+
+
+def test_non_build_command_is_forwarded_without_recipe_patching(candidate_wrapper):
+    wrapper, environment = candidate_wrapper
+    arguments = ["--version"]
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(wrapper), *arguments], env=environment, check=True, capture_output=True, text=True
+    )
+    if result.stdout.splitlines() != arguments:
+        pytest.fail("candidate wrapper changed a non-build invocation")
+
+
+def _treelite_recipe(tmp_path, local_value):
+    recipe_directory = tmp_path / "libnvforest"
+    recipe_directory.mkdir()
+    (recipe_directory / "conda_build_config.yaml").write_text(yaml.safe_dump({"treelite_version_build": [local_value]}))
+    recipe = recipe_directory / "recipe.yaml"
+    recipe.write_text(
+        yaml.safe_dump(
+            {
+                "package": {"name": "libnvforest", "version": "26.12.00"},
+                "requirements": {"host": ["treelite ${{ treelite_version_build }}"]},
+            }
+        )
+    )
+    return recipe_directory
+
+
+def _patch_treelite_recipe(tmp_path, candidate_wrapper, train_values):
+    wrapper, environment = candidate_wrapper
+    Path(environment["RAPIDS_CANDIDATE_RATTLER_VARIANT_CONFIG"]).write_text(
+        yaml.safe_dump({"python": ["3.12"], "treelite_version_build": train_values})
+    )
+    recipe_directory = _treelite_recipe(tmp_path, "==4.8.1")
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(wrapper), "build", "--recipe", str(recipe_directory)],
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return recipe_directory, result
+
+
+def _patched_host_requirements(result):
+    patched = Path(result.stdout.splitlines()[2]) / "recipe.yaml"
+    return yaml.safe_load(patched.read_text())["requirements"]["host"]
+
+
+def test_candidate_build_keeps_an_exact_operator_the_train_variant_already_carries(tmp_path, candidate_wrapper):
+    # Release run 46199648674: the train kept nvforest's "==4.8.1" and the patcher
+    # added another "==", so rattler-build rejected "treelite ====4.8.1".
+    _, result = _patch_treelite_recipe(tmp_path, candidate_wrapper, ["==4.8.1"])
+
+    if result.returncode != 0:
+        pytest.fail(f"candidate wrapper failed: {result.stderr}")
+    if "treelite ${{ treelite_version_build }}" not in _patched_host_requirements(result):
+        pytest.fail("candidate recipe added a second exact operator to a train value that already has one")
+
+
+def test_candidate_build_adds_the_local_exact_operator_to_a_bare_train_variant(tmp_path, candidate_wrapper):
+    _, result = _patch_treelite_recipe(tmp_path, candidate_wrapper, ["4.8.1"])
+
+    if result.returncode != 0:
+        pytest.fail(f"candidate wrapper failed: {result.stderr}")
+    if "treelite ==${{ treelite_version_build }}" not in _patched_host_requirements(result):
+        pytest.fail("candidate recipe lost the producer's exact operator for a bare train value")
+
+
+def test_candidate_build_refuses_train_variants_that_mix_operator_spellings(tmp_path, candidate_wrapper):
+    recipe_directory, result = _patch_treelite_recipe(tmp_path, candidate_wrapper, ["4.8.1", "==4.9.0"])
+
+    if result.returncode == 0:
+        pytest.fail("candidate wrapper accepted train values with and without an operator")
+    if "treelite_version_build" not in result.stderr or "operator" not in result.stderr:
+        pytest.fail(f"candidate wrapper did not explain the mixed spelling: {result.stderr}")
+    if result.stdout.strip():
+        pytest.fail("candidate wrapper forwarded a build after refusing the recipe")
+    if list(recipe_directory.parent.glob(".libnvforest.release-candidate-*")):
+        pytest.fail("candidate wrapper wrote a disposable recipe before refusing it")

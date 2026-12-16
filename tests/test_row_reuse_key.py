@@ -212,6 +212,16 @@ def test_a_package_row_that_names_no_build_needs_no_row_locks(tmp_path):
     assert not output.exists()  # noqa: S101
 
 
+def test_candidate_setup_passes_the_rows_locks_from_what_it_read():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    locks = setup.index('row_key_inputs.py" row-locks')
+    assert setup.index('wheel_constraint="$(bash') < locks < setup.index('row_reuse_key.py" \\')  # noqa: S101
+    assert '--locks "${lock_source}"' in setup[locks:]  # noqa: S101
+    assert '${row_locks_file:+--row-locks "${row_locks_file}"}' in setup  # noqa: S101
+    for read in ("--reads bootstrap_conda", "--reads conda", "--reads wheel"):
+        assert read in setup[:locks]  # noqa: S101
+
+
 def test_identity_key_order_does_not_change_the_key(tmp_path):
     reordered = dict(reversed(list(ROW_IDENTITY.items())))
     assert key(tmp_path, "base") == key(tmp_path, "reordered", **{"row-identity": json.dumps(reordered)})  # noqa: S101
@@ -275,6 +285,21 @@ def test_malformed_inputs_fail(tmp_path, overrides):
     result, output = compute(tmp_path, **overrides)
     assert result.returncode != 0  # noqa: S101
     assert not output.exists()  # noqa: S101
+
+
+def test_candidate_setup_computes_and_exports_the_key_after_upstream_inputs():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    computed = setup.index('python3 "${script_directory}/row_reuse_key.py"')
+    assert setup.index('row_key_inputs.py" upstream --selected "${selected}" >"${upstream_inputs}"') < computed  # noqa: S101
+    assert setup.index('row_key_inputs.py" build-inputs') < computed  # noqa: S101
+    assert '--runtime-image "${RELEASE_CANDIDATE_RUNTIME_IMAGE:-}"' in setup  # noqa: S101
+    assert "printf 'RELEASE_CANDIDATE_ROW_REUSE_KEY=%s\\n'" in setup  # noqa: S101
+    assert '--row-entrypoint "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}"' in setup  # noqa: S101
+    assert '--row-identity "${RELEASE_CANDIDATE_ROW_IDENTITY:-}"' in setup  # noqa: S101
+    action = (Path(__file__).parents[1] / "release-candidate-dependencies" / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_ROW_ENTRYPOINT: ${{ inputs.row-entrypoint }}" in action  # noqa: S101
+    assert "RELEASE_CANDIDATE_ROW_IDENTITY: ${{ inputs.row-identity }}" in action  # noqa: S101
+    assert "row-inputs" not in action  # noqa: S101
 
 
 def development_inputs():
@@ -456,6 +481,15 @@ def test_a_container_row_refuses_row_locks(tmp_path, compute_row):
     assert not output.exists()  # noqa: S101
 
 
+def test_setup_keys_an_image_row_from_its_image_inputs():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    assert 'row_key_inputs.py" image-inputs' in setup  # noqa: S101
+    assert '--image-row "${image_row}"' in setup  # noqa: S101
+    assert '--build-inputs "${key_build_inputs}"' in setup  # noqa: S101
+    action = (Path(__file__).parents[1] / "release-candidate-dependencies" / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_IMAGE_ROW: ${{ inputs.image-row }}" in action  # noqa: S101
+
+
 # A rapidsai/docker image row (container:rapids-docker): built on the runner from the train's conda packages and the
 # frozen integration source, so it keys on those, on the producer commit and on its own matrix row. One row builds both
 # base and notebooks, so the row carries no KIND: this is the entry shared-workflows' docker release workflow sends.
@@ -616,3 +650,11 @@ def test_a_docker_row_that_names_no_build_gets_no_key(tmp_path):
 def test_a_row_matrix_is_refused_outside_a_runner_built_container_row(tmp_path, unit):
     result, _ = compute(tmp_path, **{"row-matrix": json.dumps(DOCKER_ROW), "unit": unit})
     assert result.returncode != 0  # noqa: S101
+
+
+def test_candidate_setup_passes_the_row_matrix_to_the_key():
+    root = Path(__file__).parents[1] / "release-candidate-dependencies"
+    assert '--row-matrix "${RELEASE_CANDIDATE_ROW_MATRIX:-}"' in (root / "setup.sh").read_text()  # noqa: S101
+    action = (root / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_ROW_MATRIX: ${{ inputs.row-matrix }}" in action  # noqa: S101
+    assert "\n  row-matrix:\n" in action  # noqa: S101

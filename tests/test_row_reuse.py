@@ -293,6 +293,13 @@ def test_reusing_again_in_a_later_attempt_of_the_same_run_is_idempotent(tmp_path
     assert outputs["reused"] == "true"  # noqa: S101
 
 
+def test_candidate_setup_installs_the_reuse_command_only_for_a_row_with_a_key():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    install = setup.index('>"${tools}/candidate-row-reuse"')
+    assert setup.index('row_reuse_key="$(python3 "${script_directory}/row_reuse_key.py"') < install  # noqa: S101
+    assert 'if [[ -n "${row_reuse_key}" ]]; then\n  cp "${script_directory}/row_reuse.py"' in setup  # noqa: S101
+
+
 def original_reference(root, reference):
     """What the earlier run's upload left in its own train: the reference, with no reuse block."""
     digest = reference["build_input_digest"]
@@ -413,6 +420,11 @@ def test_an_index_entry_without_valid_same_run_inputs_is_not_reused(tmp_path, in
     result, outputs = run_reuse(tmp_path)
     assert result.returncode == 0, result.stderr  # noqa: S101
     assert outputs == {"reused": "false"}  # noqa: S101
+
+
+def test_candidate_setup_passes_the_run_attempt_to_the_reuse_check():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    assert '--run-attempt "${GITHUB_RUN_ATTEMPT:?}"' in setup  # noqa: S101
 
 
 # A run that didn't complete (a row failed, or it was cancelled) still leaves the rows verify checked: verify writes a
@@ -638,3 +650,8 @@ def test_a_file_already_in_the_directory_with_other_content_is_not_overwritten(t
     result, _ = fetch(tmp_path, "*.oci-image.json")
     assert result.returncode != 0  # noqa: S101
     assert existing.read_bytes() == b"other"  # noqa: S101
+
+
+def test_the_reuse_command_passes_its_arguments_through():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    assert r'--github-output "${GITHUB_OUTPUT:?}" "$@"\n' in setup  # noqa: S101

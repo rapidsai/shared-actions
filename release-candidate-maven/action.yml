@@ -1,0 +1,90 @@
+name: Release-candidate Maven build helpers
+description: >-
+  For a Maven release row: serve declared same-run Maven downloads from the row's local Maven repository, or package
+  the row's Maven build as the archive and identity the release catalog records.
+
+inputs:
+  operation:
+    description: install-download-shim (before the build script) or package (after it).
+    required: true
+  downloads:
+    description: >-
+      install-download-shim: JSON object mapping an artifact-name prefix the build script downloads to the Maven
+      group:artifact dependency setup put in MAVEN_LOCAL_REPO.
+    required: false
+    default: ""
+  package:
+    description: >-
+      package: JSON packaging declaration (unit, source, and directory/coordinate/pom/primary or group/identity);
+      see package_maven.py.
+    required: false
+    default: ""
+  version:
+    description: package - the train's frozen Maven version for the unit.
+    required: false
+    default: ""
+  arch:
+    description: package - amd64 or arm64.
+    required: false
+    default: ""
+  cuda-version:
+    description: package - the row's CUDA version.
+    required: false
+    default: ""
+  artifact-name:
+    description: package - the row's catalog artifact name, [A-Za-z0-9_-]+ and unique per row.
+    required: false
+    default: ""
+  output-directory:
+    description: package - where to write the archive and identity, relative to the workspace.
+    required: false
+    default: .release-candidate-artifacts/maven
+
+outputs:
+  config:
+    description: package - the release-catalog configuration for the archive.
+    value: ${{ steps.package.outputs.config }}
+
+runs:
+  using: composite
+  steps:
+    - name: Serve declared Maven downloads from the local repository
+      if: ${{ inputs.operation == 'install-download-shim' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        DOWNLOADS: ${{ inputs.downloads }}
+      run: |
+        set -euo pipefail
+        directory="${RUNNER_TEMP}/release-candidate-maven-tools"
+        python3 "${ACTION_PATH}/install_download_shim.py" \
+          --downloads "${DOWNLOADS}" --directory "${directory}" --github-path "${GITHUB_PATH}"
+    - name: Package the Maven build for the release catalog
+      id: package
+      if: ${{ inputs.operation == 'package' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PACKAGE: ${{ inputs.package }}
+        VERSION: ${{ inputs.version }}
+        ARCH: ${{ inputs.arch }}
+        CUDA_VERSION: ${{ inputs.cuda-version }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        OUTPUT_DIRECTORY: ${{ inputs.output-directory }}
+      run: |
+        set -euo pipefail
+        config="$(python3 "${ACTION_PATH}/package_maven.py" \
+          --spec "${PACKAGE}" \
+          --version "${VERSION}" \
+          --arch "${ARCH}" \
+          --cuda-version "${CUDA_VERSION}" \
+          --artifact-name "${ARTIFACT_NAME}" \
+          --output-directory "${OUTPUT_DIRECTORY}" \
+          --local-repository "${MAVEN_LOCAL_REPO:-${HOME}/.m2/repository}")"
+        echo "config=${config}" >> "${GITHUB_OUTPUT}"
+    - name: Refuse an unknown operation
+      if: ${{ inputs.operation != 'install-download-shim' && inputs.operation != 'package' }}
+      shell: bash
+      run: |
+        echo "operation must be install-download-shim or package" >&2
+        exit 1

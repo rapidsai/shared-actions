@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Shared test helpers. Standard library only."""
+"""Shared test helpers. Standard library only: ci/run_package_escrow_proxy_tests.sh runs in a minimal venv."""
 
 from __future__ import annotations
 

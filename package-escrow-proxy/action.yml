@@ -1,0 +1,56 @@
+name: Serve the package escrow to pixi, uv and rattler-build
+description: >-
+  Start a read-only localhost proxy for one escrow snapshot (conda repodata and PEP 503 indexes plus the escrowed
+  files, in the escrow S3 bucket) and point pixi and uv at it, so a job resolves and downloads only what it needs
+  without reaching conda.anaconda.org or PyPI. The job must already hold AWS credentials with the package-escrow
+  read role (aws-actions/configure-aws-credentials exports AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+  AWS_SESSION_TOKEN); the proxy uses them, has no fallback to the public indexes, and fails the step when the
+  snapshot is not readable. Requires python3 on the runner and nothing from PyPI. The proxy trusts one CA bundle for
+  S3: SSL_CERT_FILE when set, else the OS bundle (/etc/pki/tls/certs/ca-bundle.crt, then
+  /etc/ssl/certs/ca-certificates.crt); with neither, the step fails.
+
+inputs:
+  bucket:
+    description: Escrow S3 bucket (rapids-release-package-escrow).
+    required: true
+  region:
+    description: AWS region of the escrow bucket. A wrong region fails the step; it is never guessed.
+    required: true
+  snapshot:
+    description: >-
+      Snapshot id: the 64-character hash `package_escrow mirror --execute` prints and records in its manifest as
+      index_snapshot. It names the exact set of packages the tools can resolve.
+    required: true
+  channels:
+    description: >-
+      Space-separated conda channels to redirect to the escrow, as they appear in pixi.toml or a lockfile (for
+      conda-forge, https://conda.anaconda.org/conda-forge).
+    required: false
+    default: conda-forge
+
+outputs:
+  url:
+    description: Base URL of the proxy, http://127.0.0.1:<port>.
+    value: ${{ steps.proxy.outputs.url }}
+  conda-url:
+    description: >-
+      Conda channel root for the snapshot; <conda-url>/<channel> is a channel for rattler-build (--channel) or conda.
+    value: ${{ steps.proxy.outputs.conda-url }}
+  pypi-index:
+    description: PEP 503 index URL for the snapshot (set as UV_DEFAULT_INDEX and PIP_INDEX_URL for later steps).
+    value: ${{ steps.proxy.outputs.pypi-index }}
+
+runs:
+  using: composite
+  steps:
+    - name: Start the escrow proxy and configure the tools
+      id: proxy
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BUCKET: ${{ inputs.bucket }}
+        REGION: ${{ inputs.region }}
+        SNAPSHOT: ${{ inputs.snapshot }}
+        CHANNELS: ${{ inputs.channels }}
+      run: |
+        "${ACTION_PATH}/start.sh"

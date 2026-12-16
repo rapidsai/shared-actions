@@ -185,7 +185,8 @@ def test_a_row_built_before_in_a_run_that_never_completed_is_left_open(store, tm
     _, _, decisions = plan_decisions(tmp_path)
     assert reuse_plan.decide_jobs(decisions, MANIFEST["jobs"]) == ["kvikio--cpp-build"]  # noqa: S101
     kvikio = {decision["outcome"] for decision in decisions if decision["job"] == "kvikio--cpp-build"}
-    assert "builds: no completed earlier build of this row" in kvikio  # noqa: S101
+    # Nothing of its own changed since that build, so its upstream row building in this run is the whole cause.
+    assert "builds: upstream: rapids-logger--conda-cpp-build 13.4.3, 3.12, amd64 builds" in kvikio  # noqa: S101
 
 
 def test_once_its_upstream_finished_the_open_row_is_reused_and_the_other_builds(store, tmp_path):

@@ -870,7 +870,8 @@ def changed(record, path, value):
             "CI image: sha256:0000000 → sha256:6666666",
         ),
         (("producer", "sha"), "0" * 40, "source: rapidsai/rapids-logger 0000000 → 1111111"),
-        (("build_inputs", "train_inputs", "lock_receipt_sha256"), "0" * 64, "locks changed"),
+        (("row_locks", "conda", 0, "sha256"), "0" * 64, "locks: conda build"),
+        (("row_locks", "bootstrap_conda", 1, "sha256"), "0" * 64, "locks: bootstrap rapids-dependency-file-generator"),
         (("build", "identity", "script"), "ci/old.sh", "release-file settings: script"),
     ],
 )
@@ -878,16 +879,28 @@ def test_a_root_miss_names_the_first_input_that_changed(store, tmp_path, path, v
     row = LOGGER_JOB["matrix"]["include"][0]
     history(store, LOGGER_JOB, row, changed(current_record(tmp_path, LOGGER_JOB, row), path, value))
     _, _, outcomes, _ = run_plan(tmp_path)
-    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause}") in outcomes  # noqa: S101
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause} (since run 300.1)") in outcomes  # noqa: S101
 
 
-def test_the_first_difference_wins_when_several_inputs_changed(store, tmp_path):
+def test_every_input_that_changed_is_named_in_reading_order(store, tmp_path):
     row = LOGGER_JOB["matrix"]["include"][0]
     previous = changed(current_record(tmp_path, LOGGER_JOB, row), ("producer", "sha"), "0" * 40)
     previous = changed(previous, ("implementation_revisions", "shared-actions"), "9" * 40)
+    previous = changed(previous, ("implementation_revisions", "gha-tools"), "8" * 40)
+    previous = changed(previous, ("row_locks", "conda", 1, "closure_sha256"), "0" * 64)
     history(store, LOGGER_JOB, row, previous)
     _, _, outcomes, _ = run_plan(tmp_path)
-    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", "builds: tooling: shared-actions 9999999 → 4444444") in outcomes  # noqa: S101
+    cause = (
+        "tooling: gha-tools 8888888 → 3333333, shared-actions 9999999 → 4444444; "
+        "source: rapidsai/rapids-logger 0000000 → 1111111; locks: conda host"
+    )
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause} (since run 300.1)") in outcomes  # noqa: S101
+
+
+def test_a_row_keyed_before_row_locks_names_the_key_format_change():
+    current = {"row_locks": {"schema_version": 1, "bootstrap_conda": [], "conda": [], "wheel": []}, "build_inputs": {}}
+    previous = {"build_inputs": {"train_inputs": {"lock_receipt_sha256": "0" * 64}}}
+    assert reuse_plan._cause(current, previous) == "locks: now keyed on the row's own locks, not the train's receipt"  # noqa: S101
 
 
 def test_an_upstream_package_change_names_the_upstream_repository(store, tmp_path):
@@ -900,7 +913,8 @@ def test_an_upstream_package_change_names_the_upstream_repository(store, tmp_pat
         path.unlink()
     history(store, KVIKIO_JOB, row, previous)
     _, _, outcomes, _ = run_plan(tmp_path)
-    assert (KVIKIO_JOB["id"], "13.4.3, 3.12, amd64", "builds: upstream: rapidsai/rapids-logger changed") in outcomes  # noqa: S101
+    cause = "builds: upstream: rapidsai/rapids-logger changed (since run 300.1)"
+    assert (KVIKIO_JOB["id"], "13.4.3, 3.12, amd64", cause) in outcomes  # noqa: S101
 
 
 def test_a_row_without_a_previous_build_says_so(store, tmp_path):
@@ -908,21 +922,36 @@ def test_a_row_without_a_previous_build_says_so(store, tmp_path):
     assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", "builds: no earlier build of this row") in outcomes  # noqa: S101
 
 
-def test_a_previous_build_that_never_completed_is_not_the_comparison(store, tmp_path):
+def test_the_newest_earlier_build_is_the_comparison_whether_or_not_its_run_completed(store, tmp_path):
+    # Release run 49716246251 blamed gha-tools: the newest completed build predated a gha-tools bump, but the newest
+    # build of the row (in a cancelled run) had today's gha-tools, and only the locks changed since it.
+    row = LOGGER_JOB["matrix"]["include"][0]
+    record = current_record(tmp_path, LOGGER_JOB, row)
+    stale_locks = changed(record, ("row_locks", "bootstrap_conda", 0, "sha256"), "0" * 64)
+    history(
+        store, LOGGER_JOB, row, changed(stale_locks, ("implementation_revisions", "gha-tools"), "8" * 40), run="300"
+    )
+    history(store, LOGGER_JOB, row, stale_locks, run="350", complete=False)
+    _, _, outcomes, _ = run_plan(tmp_path)
+    expected = (
+        LOGGER_JOB["id"],
+        "13.4.3, 3.12, amd64",
+        "builds: locks: bootstrap rapids-build-backend (since run 350.1)",
+    )
+    assert expected in outcomes  # noqa: S101
+
+
+def test_a_newest_build_with_the_same_inputs_names_the_completed_build_it_differs_from(store, tmp_path):
     row = LOGGER_JOB["matrix"]["include"][0]
     record = current_record(tmp_path, LOGGER_JOB, row)
     history(store, LOGGER_JOB, row, changed(record, ("producer", "sha"), "0" * 40), run="300")
-    history(
-        store,
-        LOGGER_JOB,
-        row,
-        changed(record, ("runtime_image",), IMAGES["ci-conda:13-arm64"]),
-        run="350",
-        complete=False,
-    )
+    history(store, LOGGER_JOB, row, record, run="350", complete=False)
     _, _, outcomes, _ = run_plan(tmp_path)
-    expected = (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", "builds: source: rapidsai/rapids-logger 0000000 → 1111111")
-    assert expected in outcomes  # noqa: S101
+    cause = (
+        "source: rapidsai/rapids-logger 0000000 → 1111111 "
+        "(since run 300.1; run 350.1 had the same inputs but could not be reused)"
+    )
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause}") in outcomes  # noqa: S101
 
 
 def test_a_cascaded_row_names_its_own_change_before_its_upstream(store, tmp_path):
@@ -937,7 +966,11 @@ def test_a_cascaded_row_names_its_own_change_before_its_upstream(store, tmp_path
             )
     _, _, outcomes, _ = run_plan(tmp_path)
     kvikio = {outcome for job, _, outcome in outcomes if job == KVIKIO_JOB["id"]}
-    assert kvikio == {"builds: tooling: shared-actions 9999999 → 4444444"}  # noqa: S101
+    assert kvikio == {  # noqa: S101
+        f"builds: tooling: shared-actions 9999999 → 4444444 (since run 300.1); "
+        f"upstream: rapids-logger--conda-cpp-build 13.4.3, 3.12, {arch} builds"
+        for arch in ("amd64", "arm64")
+    }
 
 
 def test_a_cascaded_row_with_nothing_else_changed_names_its_matching_upstream_row(store, tmp_path):

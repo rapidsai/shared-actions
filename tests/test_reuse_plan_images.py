@@ -237,7 +237,7 @@ def test_a_changed_base_digest_rebuilds_that_image_and_names_it_on_the_rows_that
     assert (  # noqa: S101
         IMAGE_JOB_ID,
         "ci-conda 13.4.3, 3.12, amd64",
-        "builds: base image: CUDA_BASE_IMAGE sha256:ddddddd → sha256:eeeeeee",
+        "builds: base image: CUDA_BASE_IMAGE sha256:ddddddd → sha256:eeeeeee (since run 400.1)",
     ) in outcomes
     by_row = {(job, row): outcome for job, row, outcome in outcomes}
     assert by_row[(LOGGER_JOB["id"], "13.4.3, 3.12, amd64")] == "builds: CI image: ci-conda:13-amd64 builds"  # noqa: S101
@@ -261,7 +261,7 @@ def test_a_changed_base_tag_is_named_by_its_tag(store, tmp_path):
         IMAGE_JOB_ID,
         "ci-conda 13.4.3, 3.12, amd64",
         "builds: base image: MINIFORGE_BASE_IMAGE docker.io/condaforge/miniforge3:26.3.0-0 →"
-        " docker.io/condaforge/miniforge3:26.9.4-0",
+        " docker.io/condaforge/miniforge3:26.9.4-0 (since run 400.1)",
     ) in outcomes
 
 

@@ -459,11 +459,7 @@ def _decide_image_row(
     chosen = find_reuse(s3, args, key_record)
     print(f"{job['id']} {_label(row)}: reuse key {key}", flush=True)
     if chosen is None:
-        previous = _previous_build(s3, job, key_record, context)
-        if previous is None:
-            return None, "no earlier build of this row", {}
-        record, run, attempt = previous
-        return None, _cause(key_record, record) or f"the earlier build in run {run}.{attempt} could not be reused", {}
+        return None, _miss_cause(s3, job, key_record, context), {}
     # Read the image before binding, so a bad record stops the plan without binding anything.
     image = _reused_image(s3, row, chosen[2])
     bind_reuse(s3, args, chosen)
@@ -546,22 +542,60 @@ def _upstream_by_repository(record: dict[str, Any]) -> dict[str, list[str]]:
     return {repository: sorted(entries) for repository, entries in grouped.items()}
 
 
+def _lock_label(section: str, record: Any) -> str:
+    scope = record.get("scope") if isinstance(record, dict) and isinstance(record.get("scope"), dict) else {}
+    if section == "bootstrap_conda":
+        return f"bootstrap {record.get('package') if isinstance(record, dict) else record}"
+    if section == "conda":
+        return f"conda {scope.get('environment')}"
+    return f"wheel python {scope.get('python')}"
+
+
+def _locks_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | None:
+    """Which of the row's own lock records changed, or that the key moved from the receipt digest to them."""
+    now, then = current.get("row_locks"), previous.get("row_locks")
+    if now is None and then is None:
+        return None
+    if not isinstance(now, dict) or not isinstance(then, dict):
+        if isinstance(now, dict):
+            return "locks: now keyed on the row's own locks, not the train's receipt"
+        return "locks: now keyed on the train's receipt, not the row's own locks"
+    changed: list[str] = []
+    for section in ("bootstrap_conda", "conda", "wheel"):
+        now_records = {_lock_label(section, record): record for record in now.get(section) or []}
+        then_records = {_lock_label(section, record): record for record in then.get(section) or []}
+        changed.extend(
+            label
+            for label in sorted(set(now_records) | set(then_records))
+            if now_records.get(label) != then_records.get(label)
+        )
+    if changed:
+        return f"locks: {', '.join(changed)}"
+    return "locks changed" if now != then else None
+
+
 def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | None = None) -> str | None:
-    """The first input that differs from the row's previous build, in the order a reader would look for it.
+    """Every input that differs from the row's previous build, in the order a reader would look for them.
 
     ``upstream`` names an upstream row that builds in this run: the row's upstream packages aren't known yet, so that
     row is the upstream cause, after tooling and the CI image.
     """
+    causes: list[str] = []
     now, then = current.get("implementation_revisions") or {}, previous.get("implementation_revisions") or {}
     if isinstance(now, str) != isinstance(then, str):
-        return f"tooling: development keys switched {'on' if isinstance(now, str) else 'off'}"
+        causes.append(f"tooling: development keys switched {'on' if isinstance(now, str) else 'off'}")
+        now, then = {}, {}
     if isinstance(now, str):
         now, then = {}, {}
-    for tool in (*_TOOL_ORDER, *sorted(set(now) | set(then))):
-        if now.get(tool) != then.get(tool):
-            return f"tooling: {tool} {_short(then.get(tool))} → {_short(now.get(tool))}"
+    tools = [
+        f"{tool} {_short(then.get(tool))} → {_short(now.get(tool))}"
+        for tool in dict.fromkeys((*_TOOL_ORDER, *sorted(set(now) | set(then))))
+        if now.get(tool) != then.get(tool)
+    ]
+    if tools:
+        causes.append(f"tooling: {', '.join(tools)}")
     if current.get("runtime_image") != previous.get("runtime_image"):
-        return f"CI image: {_short(previous.get('runtime_image'))} → {_short(current.get('runtime_image'))}"
+        causes.append(f"CI image: {_short(previous.get('runtime_image'))} → {_short(current.get('runtime_image'))}")
     now_bases = (current.get("build_inputs") or {}).get("base_images") or {}
     then_bases = (previous.get("build_inputs") or {}).get("base_images") or {}
     for argument in sorted(set(now_bases) | set(then_bases)):
@@ -569,46 +603,95 @@ def _cause(current: dict[str, Any], previous: dict[str, Any], upstream: str | No
         if now_base != then_base:
             now_tag, then_tag = str(now_base).split("@", 1)[0], str(then_base).split("@", 1)[0]
             if now_tag != then_tag:
-                return f"base image: {argument} {then_tag} → {now_tag}"
-            return f"base image: {argument} {_short(then_base)} → {_short(now_base)}"
+                causes.append(f"base image: {argument} {then_tag} → {now_tag}")
+            else:
+                causes.append(f"base image: {argument} {_short(then_base)} → {_short(now_base)}")
     if upstream is not None:
-        return upstream
-    now_upstream, then_upstream = _upstream_by_repository(current), _upstream_by_repository(previous)
-    for repository in sorted(set(now_upstream) | set(then_upstream)):
-        if now_upstream.get(repository) != then_upstream.get(repository):
-            return f"upstream: {repository} changed"
+        causes.append(upstream)
+    else:
+        now_upstream, then_upstream = _upstream_by_repository(current), _upstream_by_repository(previous)
+        causes.extend(
+            f"upstream: {repository} changed"
+            for repository in sorted(set(now_upstream) | set(then_upstream))
+            if now_upstream.get(repository) != then_upstream.get(repository)
+        )
     now_producer, then_producer = current.get("producer") or {}, previous.get("producer") or {}
     if now_producer.get("sha") != then_producer.get("sha"):
         before, after = _short(then_producer.get("sha")), _short(now_producer.get("sha"))
-        return f"source: {now_producer.get('repository')} {before} → {after}"
+        causes.append(f"source: {now_producer.get('repository')} {before} → {after}")
+    locks = _locks_cause(current, previous)
+    if locks is not None:
+        causes.append(locks)
     now_inputs, then_inputs = current.get("build_inputs") or {}, previous.get("build_inputs") or {}
     now_train, then_train = now_inputs.get("train_inputs") or {}, then_inputs.get("train_inputs") or {}
-    for field, label in (("lock_receipt_sha256", "locks"), ("variant_receipt_sha256", "variants")):
-        if now_train.get(field) != then_train.get(field):
-            return f"{label} changed"
-    for field, label in (
-        ("build_policy", "build policy"),
-        ("source_inputs", "build sources or tools"),
-        ("versions", "package versions"),
-        ("build_implementation_repositories", "tooling repositories"),
-        ("refresh_key", "image refresh key"),
-    ):
-        if now_inputs.get(field) != then_inputs.get(field):
-            return f"{label} changed"
+    # A key with row locks has no receipt digest; the move between the two is named by the locks cause above.
+    fields = [("variant_receipt_sha256", "variants")]
+    if locks is None:
+        fields.insert(0, ("lock_receipt_sha256", "locks"))
+    causes.extend(f"{label} changed" for field, label in fields if now_train.get(field) != then_train.get(field))
+    causes.extend(
+        f"{label} changed"
+        for field, label in (
+            ("build_policy", "build policy"),
+            ("source_inputs", "build sources or tools"),
+            ("versions", "package versions"),
+            ("build_implementation_repositories", "tooling repositories"),
+            ("refresh_key", "image refresh key"),
+        )
+        if now_inputs.get(field) != then_inputs.get(field)
+    )
     now_row, then_row = current.get("image_row") or {}, previous.get("image_row") or {}
-    for name in sorted(set(now_row) | set(then_row)):
-        if now_row.get(name) != then_row.get(name):
-            return f"ci-imgs matrix row: {name}"
+    causes.extend(
+        f"ci-imgs matrix row: {name}"
+        for name in sorted(set(now_row) | set(then_row))
+        if now_row.get(name) != then_row.get(name)
+    )
     now_build, then_build = current.get("build") or {}, previous.get("build") or {}
     if now_build.get("entrypoint") != then_build.get("entrypoint"):
-        return "release entrypoint changed"
+        causes.append("release entrypoint changed")
     now_identity, then_identity = now_build.get("identity") or {}, then_build.get("identity") or {}
-    for name in sorted(set(now_identity) | set(then_identity)):
-        if now_identity.get(name) != then_identity.get(name):
-            return f"release-file settings: {name}"
-    if now_inputs != then_inputs:
-        return "build inputs changed"
-    return None
+    settings = [
+        name
+        for name in sorted(set(now_identity) | set(then_identity))
+        if now_identity.get(name) != then_identity.get(name)
+    ]
+    if settings:
+        causes.append(f"release-file settings: {', '.join(settings)}")
+    if not causes and now_inputs != then_inputs:
+        causes.append("build inputs changed")
+    return "; ".join(causes) or None
+
+
+def _miss_cause(
+    s3: S3, job: dict[str, Any], record: dict[str, Any], context: dict[str, str], upstream: str | None = None
+) -> str:
+    """Why a row that missed builds, compared with the newest earlier build of it, and naming that build.
+
+    The newest build is the comparison whether or not its run completed: release run 49716246251 compared with an
+    older completed build and blamed a gha-tools bump the row's newest build already had, when only its locks had
+    changed. If the newest build had the same inputs, the newest completed build is named as well.
+    """
+    latest = _previous_build(s3, job, record, context, completed_only=False)
+    if latest is None:
+        return upstream or "no earlier build of this row"
+    then, run, attempt = latest
+    cause = _cause(record, then, upstream)
+    if upstream is not None and cause == upstream:
+        return upstream
+    if upstream is not None and cause is not None and cause.endswith(f"; {upstream}"):
+        # The comparison names the row's own changes; the upstream row building is this run's, not that build's.
+        return f"{cause.removesuffix(f'; {upstream}')} (since run {run}.{attempt}); {upstream}"
+    if cause is not None:
+        return f"{cause} (since run {run}.{attempt})"
+    completed = _previous_build(s3, job, record, context)
+    if completed is not None and completed[1:] != (run, attempt):
+        older = _cause(record, completed[0], upstream)
+        if older is not None and older != upstream:
+            return (
+                f"{older} (since run {completed[1]}.{completed[2]}; run {run}.{attempt} had the same inputs "
+                "but could not be reused)"
+            )
+    return upstream or f"the earlier build in run {run}.{attempt} could not be reused"
 
 
 def _label(row: dict[str, str]) -> str:
@@ -870,11 +953,7 @@ def _decide_row(
     elapsed = time.monotonic() - started
     print(f"{job['id']} {_label(row)}: reuse key {key} ({elapsed:.1f} s)", flush=True)
     if chosen is None:
-        previous = _previous_build(s3, job, key_record, context)
-        if previous is None:
-            return None, "no earlier build of this row", {}
-        record, run, attempt = previous
-        return None, _cause(key_record, record) or f"the earlier build in run {run}.{attempt} could not be reused", {}
+        return None, _miss_cause(s3, job, key_record, context), {}
     references = list(bind_reuse(s3, args, chosen).values())
     return references, f"reused from run {chosen[0]}.{chosen[1]}", _hit(key, key_record, chosen)
 
@@ -916,20 +995,19 @@ def _cascaded_row(
     """Why a row whose upstream builds in this run builds: a change of its own if any, else that upstream row.
 
     Returns (the cause, whether the row may still be reused once its upstream finished): only when nothing of its
-    own changed since an earlier build of it. A build that was verified but whose run never completed counts here;
-    reuse can take it (row_reuse.py), though the cause report compares with completed builds only.
+    own changed since an earlier build of it. A build that was verified but whose run never completed counts here,
+    since reuse can take it (row_reuse.py); the cause names the newest earlier build either way (_miss_cause).
     """
     computed = _row_key(job, row, train, build, locks, [], image_map, workspace)
     if computed is None:
         return "no reuse key", False
     current = computed[1]
-    previous = _previous_build(s3, job, current, context)
+    previous = _previous_build(s3, job, current, context) or _previous_build(
+        s3, job, current, context, completed_only=False
+    )
     if previous is None:
-        earlier = _previous_build(s3, job, current, context, completed_only=False)
-        if earlier is None:
-            return "no earlier build of this row", False
-        return "no completed earlier build of this row", _own_cause(current, earlier[0]) is None
-    return _cause(current, previous[0], upstream) or upstream, _own_cause(current, previous[0]) is None
+        return "no earlier build of this row", False
+    return _miss_cause(s3, job, current, context, upstream), _own_cause(current, previous[0]) is None
 
 
 def _own_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | None:

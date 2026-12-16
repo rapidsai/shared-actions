@@ -95,6 +95,13 @@ job's matrix of rows that must build. A job is decided only when every job it
 needs was reused in full; otherwise its rows build, and each row's own reuse
 check can still reuse it once its upstream finished.
 
+For a row that builds, the plan's summary names every input that differs from
+the newest earlier build of the row, whether or not that build's run completed,
+in reading order (tooling, CI image, base images, upstream, source, the row's
+own lock records, then build inputs and release-file settings), and the run it
+compares with. If that build had the same inputs but could not be reused, the
+newest completed build is the comparison and both runs are named.
+
 The same decision can be made when the train is planned, before its release
 run (`reuse_plan.py --mode train`, run by Create/Update Train at the train's
 shared-actions commit). It writes nothing but the plan:

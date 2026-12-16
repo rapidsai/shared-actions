@@ -1,4 +1,4 @@
-# Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 [tool.ruff]
 line-length = 120
@@ -22,6 +22,9 @@ select = [
     "PERF",
     # flake8-pie
     "PIE",
+    # Preserve bugbear B037 constructor return/yield coverage in Ruff.
+    "PLE0100",
+    "PLE0101",
     # flake8-return
     "RET",
     # ruff-exclusive checks

@@ -88,6 +88,34 @@ whose file names match (plain names, no directory part) into `<dir>`, each check
 run's artifact index recorded. A docker image row uses it to recover its image record, so the job that assembles
 the multi-arch index reads the same record whether the row built or was reused.
 
+The `candidate-reuse-plan` action decides every package row of a release run
+before any build job starts, with the same modules, so it computes the same
+keys. It binds the rows an earlier complete run can supply and outputs each
+job's matrix of rows that must build. A job is decided only when every job it
+needs was reused in full; otherwise its rows build, and each row's own reuse
+check can still reuse it once its upstream finished.
+
+For a row that builds, the plan's summary names every input that differs from
+the newest earlier build of the row, whether or not that build's run completed,
+in reading order (tooling, CI image, base images, upstream, source, the row's
+own lock records, then build inputs and release-file settings), and the run it
+compares with. If that build had the same inputs but could not be reused, the
+newest completed build is the comparison and both runs are named. A row whose
+CI image or upstream row builds in this run names its own changes first, then
+that image or row, comparing without the inputs it can't know yet.
+
+The same decision can be made when the train is planned, before its release
+run (`reuse_plan.py --mode train`, run by Create/Update Train at the train's
+shared-actions commit). It writes nothing but the plan:
+`<train prefix>/<train>/reuse-plans/<planning run>-<attempt>.json`, each row's
+decision with, for a hit, its key, key record, earlier run and references. The
+release run then uses the action with `mode: apply`: it takes the train's
+newest plan, requires it to be for exactly the release file's manifest, and
+re-checks every hit against the store (completion record, checksums, object
+versions, same-run inputs against this run's bindings, wave by wave) before
+binding it. Keys are not computed again. A hit that no longer holds stops the
+run; Create/Update Train plans again.
+
 CMake never downloads rapids-cmake in a candidate build. Create/Update Train runs
 `stage-rapids-cmake.sh` once per train: it fetches the train's pinned commit with
 git (retried), checks it, and stores a reproducible tarball at

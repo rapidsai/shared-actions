@@ -1,0 +1,204 @@
+name: Plan release-candidate row reuse
+description: >-
+  Decide every build row of a release run before any build job starts, CI images first: bind the rows an earlier
+  complete run can supply, and output each job's matrix of rows that must build and the image map. With mode
+  apply, the rows were decided when the train was planned: the run re-checks and binds the train's recorded hits
+  instead of computing keys.
+
+inputs:
+  mode:
+    description: >-
+      run: decide every row in this run. apply: re-check and bind the reuse plan Create/Update Train recorded for
+      the train (reuse_plan.py --mode train); a train without one, or planned for another manifest, stops the run.
+      job: decide the rows of one job (job, rows) after the jobs it needs finished, before the job starts, so a row
+      that can be reused never starts its build container; run it for the jobs in decide-jobs.
+    required: false
+    default: run
+  job:
+    description: With mode job, the manifest job whose rows to decide.
+    required: false
+    default: ""
+  rows:
+    description: >-
+      With mode job, the JSON matrix (an object with an include list) of the job's rows that run or apply left to
+      build.
+    required: false
+    default: ""
+  manifest:
+    description: >-
+      JSON written by the release-file generator: schema_version 1 and the build jobs, each with id, repository,
+      project, unit, family, entrypoint, identity (its static with: values), needs and matrix. A CI image job
+      (family container) needs no job and its matrix is the image matrix. Give this or manifest-file, not both.
+    required: false
+    default: ""
+  manifest-file:
+    description: >-
+      Path of a file holding that manifest JSON, instead of manifest. An input reaches the plan as one environment
+      value, which Linux limits to 128 KiB; the 26.12 manifest was 82 KB with 18 projects enrolled. A file has no
+      such limit. The caller checks the file is the one its release file pins.
+    required: false
+    default: ""
+  image-map:
+    description: >-
+      JSON object, candidate image key -> digest-pinned candidate image, for images not decided by this plan
+      (verify-ci-imgs' image map); "{}" when the manifest lists the image job.
+    required: false
+    default: "{}"
+  candidate-train-sha256:
+    description: Canonical SHA-256 of the immutable release train.
+    required: true
+  candidate-bucket:
+    description: Private S3 bucket holding the candidate store.
+    required: false
+    default: rapids-release-candidates
+  candidate-train-prefix:
+    description: Root prefix for train records.
+    required: false
+    default: train-state
+  candidate-content-prefix:
+    description: Root prefix for content-addressed artifacts and the row reuse index.
+    required: false
+    default: artifacts
+
+outputs:
+  matrices:
+    description: JSON object, job id -> the matrix of its rows that build. Jobs whose rows were all reused are absent.
+    value: ${{ steps.plan.outputs.matrices }}
+  reused-jobs:
+    description: JSON list of the jobs whose every row was reused; the release file skips them.
+    value: ${{ steps.plan.outputs.reused-jobs }}
+  image-map:
+    description: >-
+      JSON object, candidate image key -> digest-pinned GHCR image: the given image map plus every image this plan
+      reused. When every image was reused, package jobs read it instead of verify-ci-imgs' map.
+    value: ${{ steps.plan.outputs.image-map }}
+  decide-jobs:
+    description: >-
+      JSON list of the jobs with a row that builds only because an upstream row builds in this run, and that may
+      still be reused once that upstream finished: run mode job for each of them before it starts.
+    value: ${{ steps.plan.outputs.decide-jobs }}
+  matrix:
+    description: >-
+      With mode job, the matrix of the job's rows that build; its include list is empty when every one was reused.
+    value: ${{ steps.plan.outputs.matrix }}
+  build:
+    description: With mode job, true when any of the job's rows builds; false when this decision reused them all.
+    value: ${{ steps.plan.outputs.build }}
+
+runs:
+  using: composite
+  steps:
+    - name: Require the plan's tools on this runner
+      shell: bash
+      run: |
+        set -euo pipefail
+        # S3 goes through boto3 in-process (s3_boto.py); jq and bash run the shared key scripts.
+        for tool in jq python3; do
+          if ! command -v "${tool}" >/dev/null; then
+            echo "candidate-reuse-plan needs ${tool} on the runner; run it on a runner that has jq and python3" >&2
+            exit 1
+          fi
+        done
+    - name: Name the plan's environment
+      id: environment
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        if [[ "${MODE}" != run && "${MODE}" != apply && "${MODE}" != job ]]; then
+          echo "candidate-reuse-plan mode must be run, apply or job, not ${MODE}" >&2
+          exit 1
+        fi
+        # The environment is cached by this Python and the hash-pinned requirements, so a run restores it in about a
+        # second instead of installing boto3 (about 6 s, release run 45892215679).
+        python="$(python3 -c 'import platform, sys; print(platform.python_implementation() + "-" + platform.python_version() + "-" + sys.executable)' | sha256sum | cut -c1-16)"
+        requirements="$(sha256sum "${ACTION_PATH}/requirements.txt" | cut -c1-16)"
+        {
+          printf 'path=%s\n' "${RUNNER_TEMP:?}/candidate-reuse-plan-venv"
+          printf 'key=candidate-reuse-plan-venv-v1-%s-%s-%s-%s\n' "${RUNNER_OS:?}" "${RUNNER_ARCH:?}" "${python}" "${requirements}"
+        } >> "${GITHUB_OUTPUT}"
+    - name: Restore the plan's environment
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.environment.outputs.path }}
+        key: ${{ steps.environment.outputs.key }}
+    - name: Install the plan's pinned dependency
+      id: install
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ENVIRONMENT: ${{ steps.environment.outputs.path }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        if [[ "${CACHE_HIT}" != true ]]; then
+          python3 -m venv "${ENVIRONMENT}"
+          "${ENVIRONMENT}/bin/python" -m pip install --quiet --no-deps --require-hashes \
+            -r "${ACTION_PATH}/requirements.txt"
+        fi
+        # A restored environment must hold exactly the pinned packages, or the plan doesn't run on it.
+        "${ENVIRONMENT}/bin/python" -m pip install --quiet --no-deps --require-hashes --no-index --dry-run \
+          -r "${ACTION_PATH}/requirements.txt" > /dev/null 2>&1 || {
+          echo "the restored plan environment does not match requirements.txt; reinstalling" >&2
+          rm -rf "${ENVIRONMENT}"
+          python3 -m venv "${ENVIRONMENT}"
+          "${ENVIRONMENT}/bin/python" -m pip install --quiet --no-deps --require-hashes \
+            -r "${ACTION_PATH}/requirements.txt"
+        }
+        "${ENVIRONMENT}/bin/python" -c 'import boto3, botocore'
+        printf 'python=%s\n' "${ENVIRONMENT}/bin/python" >> "${GITHUB_OUTPUT}"
+    - name: Decide every row
+      id: plan
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REUSE_PLAN_PYTHON: ${{ steps.install.outputs.python }}
+        MODE: ${{ inputs.mode }}
+        MANIFEST: ${{ inputs.manifest }}
+        MANIFEST_FILE: ${{ inputs.manifest-file }}
+        IMAGE_MAP: ${{ inputs.image-map }}
+        TRAIN_SHA256: ${{ inputs.candidate-train-sha256 }}
+        BUCKET: ${{ inputs.candidate-bucket }}
+        TRAIN_PREFIX: ${{ inputs.candidate-train-prefix }}
+        CONTENT_PREFIX: ${{ inputs.candidate-content-prefix }}
+        JOB: ${{ inputs.job }}
+        ROWS: ${{ inputs.rows }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${MANIFEST}" && -n "${MANIFEST_FILE}" ]] || [[ -z "${MANIFEST}" && -z "${MANIFEST_FILE}" ]]; then
+          echo "candidate-reuse-plan needs exactly one of manifest and manifest-file" >&2
+          exit 1
+        fi
+        if [[ -n "${MANIFEST_FILE}" ]]; then
+          if [[ ! -f "${MANIFEST_FILE}" ]]; then
+            echo "manifest-file ${MANIFEST_FILE} does not exist" >&2
+            exit 1
+          fi
+          manifest="${MANIFEST_FILE}"
+        else
+          manifest="$(mktemp)"
+          trap 'rm -f "${manifest}"' EXIT
+          printf '%s' "${MANIFEST}" > "${manifest}"
+        fi
+        job_arguments=()
+        if [[ "${MODE}" == job ]]; then
+          job_arguments=(--job "${JOB}" --rows "${ROWS}")
+        fi
+        "${REUSE_PLAN_PYTHON:?}" -u "${ACTION_PATH}/../release-candidate-dependencies/reuse_plan.py" \
+          --mode "${MODE}" \
+          ${job_arguments[@]+"${job_arguments[@]}"} \
+          --manifest "${manifest}" \
+          --image-map "${IMAGE_MAP}" \
+          --train-sha256 "${TRAIN_SHA256}" \
+          --run-id "${GITHUB_RUN_ID:?}" \
+          --run-attempt "${GITHUB_RUN_ATTEMPT:?}" \
+          --bucket "${BUCKET}" \
+          --train-prefix "${TRAIN_PREFIX}" \
+          --content-prefix "${CONTENT_PREFIX}" \
+          --github-output "${GITHUB_OUTPUT}" \
+          --summary "${GITHUB_STEP_SUMMARY}" \
+          --server-url "${GITHUB_SERVER_URL:?}" \
+          --repository "${GITHUB_REPOSITORY:?}"

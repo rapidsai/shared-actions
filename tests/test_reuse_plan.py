@@ -567,8 +567,10 @@ def test_cli_writes_the_outputs_and_the_summary(store, tmp_path, cli_store, caps
     table = summary.read_text()
     # A run is a link to that run attempt, not a bare number.
     run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
-    assert f"| rapids-logger--conda-cpp-build | 13.4.3, 3.12, arm64 | reused from {run_link} |" in table  # noqa: S101
-    assert "| rapids-logger--conda-cpp-build | 13.4.3, 3.12, amd64 | builds: no earlier build of this row |" in table  # noqa: S101
+    row = "| rapids-logger--conda-cpp-build | 1 | CUDA 13.4.3 · Python 3.12 · arch"
+    assert f"{row} arm64 | reused from {run_link} |" in table  # noqa: S101
+    assert f"{row} amd64 | build |" in table  # noqa: S101
+    assert "| no earlier build of this row |" in table  # noqa: S101
     assert "reuse key" in capsys.readouterr().out  # noqa: S101
 
 

@@ -22,14 +22,17 @@ Writes to --github-output:
 - ``matrices``: JSON object, job id -> the matrix of its rows that build (only jobs with such rows);
 - ``reused-jobs``: JSON list of the jobs whose every row was reused, which the release file skips;
 - ``image-map``: JSON object, the given image map plus every image this plan reused (image key -> GHCR digest).
-Writes a table of every row and its outcome to --summary.
+Writes the plan to --summary: why rows build and the rows as matrices by job and outcome; in train mode, a
+table of every row and its whole outcome (the train's reuse-plan.md).
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1088,6 +1091,103 @@ def tooling_in_keys(train: dict[str, Any]) -> bool:
     return (train.get("candidate_build_policy") or {}).get("tooling_in_reuse_keys", True) is not False
 
 
+_BUILDS = "builds: "
+_REUSED = re.compile(r"reused from run ([0-9]+)\.([0-9]+)\Z")
+_SINCE = re.compile(r" \(since run [^)]*\)")
+_TOOLING = "tooling: "
+# The one tooling pin chosen by hand: shared-actions and gha-tools are the revisions that shared-workflows commit uses.
+_CHOSEN_TOOL = "shared-workflows "
+_SETTINGS = "release-file settings: "
+# _label's two forms, read back into the axes a row is shown by. Other matrix keys (a wheel row's package-name) are
+# not in the label, so rows differing only there are counted together.
+_ROW_LABEL = re.compile(r"([^,\s]+), ([^,\s]+), ([^,\s]+)\Z")
+_IMAGE_LABEL = re.compile(r"([^,\s]+) ([^,\s]+), ([^,\s]+), ([^,\s]+)\Z")
+_ROW_AXES = ("CUDA", "Python", "arch")
+_IMAGE_AXES = ("image", "CUDA", "Python", "arch")
+
+
+def build_reason(outcome: str) -> str:
+    """The first reason a row builds, which is enough to group it on.
+
+    An outcome names every input that changed since the row's newest build, then what builds before it in this run,
+    e.g. "builds: tooling: gha-tools a → b, shared-workflows c → d (since run 1.1); CI image: ci-conda amd64 builds".
+    Grouping on the whole text gave every combination a line. The first reason is the earliest in _cause's order;
+    of tooling pins only shared-workflows is named when it moved, because the others follow from it, and only by the
+    pin it moves to, so rows last built at different older pins share a line. Release-file settings reasons drop which
+    keys changed. The train's reuse-plan.md keeps every outcome whole.
+    """
+    reason = _SINCE.sub("", outcome.removeprefix(_BUILDS)).split("; ", 1)[0]
+    if reason.startswith(_TOOLING):
+        tools = reason.removeprefix(_TOOLING).split(", ")
+        tool = ([tool for tool in tools if tool.startswith(_CHOSEN_TOOL)] or tools)[0]
+        name, arrow, new_pin = tool.partition(" → ")
+        reason = _TOOLING + (f"{name.split(' ', 1)[0]} → {new_pin}" if arrow else tool)
+    elif reason.startswith(_SETTINGS):
+        reason = "release-file settings changed"
+    return reason
+
+
+def _point(job: str, label: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    for pattern, axes in ((_ROW_LABEL, _ROW_AXES), (_IMAGE_LABEL, _IMAGE_AXES)):
+        match = pattern.fullmatch(label)
+        if match:
+            return axes, match.groups()
+    raise PlanError(f"a row of {job} has a label this summary cannot read: {label!r}")
+
+
+def _blocks(points: set[tuple[str, ...]]) -> list[tuple[frozenset[str], ...]]:
+    """Cover ``points`` exactly with full matrices (a set of values on each axis), as few as this finds."""
+    values = tuple(frozenset(point[axis] for point in points) for axis in range(len(next(iter(points)))))
+    if math.prod(len(axis) for axis in values) == len(points):
+        return [values]
+    split = max(range(len(values)), key=lambda axis: len(values[axis]))
+    blocks = [
+        block
+        for value in sorted(values[split])
+        for block in _blocks({point for point in points if point[split] == value})
+    ]
+    merged = True
+    while merged:  # two matrices that differ on one axis only are one matrix
+        merged = False
+        pairs = [(i, j) for i in range(len(blocks)) for j in range(i + 1, len(blocks))]
+        for first, second in pairs:
+            differ = [axis for axis in range(len(values)) if blocks[first][axis] != blocks[second][axis]]
+            if len(differ) == 1:
+                axis = differ[0]
+                union = blocks[first][axis] | blocks[second][axis]
+                blocks[first] = (*blocks[first][:axis], union, *blocks[first][axis + 1 :])
+                del blocks[second]
+                merged = True
+                break
+    return blocks
+
+
+def _row_lines(outcomes: list[tuple[str, str, str]], runs_url: str) -> list[str]:
+    """One table line per job, outcome and full matrix of rows, instead of one per row."""
+    groups: dict[tuple[str, str, tuple[str, ...]], collections.Counter[tuple[str, ...]]] = collections.defaultdict(
+        collections.Counter
+    )
+    for job, label, outcome in outcomes:
+        reused = _REUSED.fullmatch(outcome)
+        if not reused and not outcome.startswith(_BUILDS):
+            raise PlanError(f"a row of {job} has outcome {outcome!r}, neither builds nor reused")
+        shown = f"reused from {_linked(reused[0].removeprefix('reused from '), runs_url)}" if reused else "build"
+        axes, point = _point(job, label)
+        groups[(job, shown, axes)][point] += 1
+    lines = []
+    for (job, shown, axes), counts in sorted(groups.items(), key=lambda g: (g[0][0], g[0][1] != "build", g[0][1])):
+        for block in _blocks(set(counts)):
+            rows = sum(n for point, n in counts.items() if all(v in block[a] for a, v in enumerate(point)))
+            matrix = " · ".join(f"{name} {', '.join(sorted(block[a]))}" for a, name in enumerate(axes))
+            lines.append(f"| {job} | {rows} | {matrix} | {shown} |")
+    return lines
+
+
+def _details(summary: str, body: list[str]) -> list[str]:
+    # The blank line after <summary> lets GitHub render the Markdown table inside the block.
+    return ["<details>", f"<summary>{summary}</summary>", "", *body, "", "</details>", ""]
+
+
 def _summary(
     outcomes: list[tuple[str, str, str]],
     reused_jobs: list[str],
@@ -1095,7 +1195,14 @@ def _summary(
     *,
     development: bool = False,
     note: str = "",
+    condensed: bool = True,
 ) -> str:
+    """The reuse plan for a run's summary page; ``condensed=False`` is the train plan's record, one line per row.
+
+    A release run's table of every row and its whole outcome ran to 226 lines on 26.12 (run 49933535273), so a run
+    shows why rows build, one line per first reason, and its rows as matrices by job and outcome, as Create/Update
+    Train's page shows its plan.
+    """
     notice = (
         [
             "**Development: the tooling commits are not in this train's reuse keys**"
@@ -1112,11 +1219,23 @@ def _summary(
         f"{len(reused_jobs)} jobs reused in full and skipped; their rows are listed here, not as jobs.",
         "",
         *([note, ""] if note else []),
-        "| Job | Row | Outcome |",
-        "| --- | --- | --- |",
     ]
-    lines += [f"| {job} | {row} | {_linked(outcome, runs_url)} |" for job, row, outcome in outcomes]
-    return "\n".join(lines) + "\n"
+    if not condensed:
+        lines += ["| Job | Row | Outcome |", "| --- | --- | --- |"]
+        lines += [f"| {job} | {row} | {_linked(outcome, runs_url)} |" for job, row, outcome in outcomes]
+        return "\n".join(lines) + "\n"
+    rows = _row_lines(outcomes, runs_url)
+    reasons = collections.Counter(build_reason(outcome) for _, _, outcome in outcomes if outcome.startswith(_BUILDS))
+    if reasons:
+        lines += _details(
+            f"Why rows build ({len(reasons)} reason{'' if len(reasons) == 1 else 's'})",
+            ["| Rows | Reason |", "| ---: | --- |", *(f"| {n} | {reason} |" for reason, n in reasons.most_common())],
+        )
+    lines += _details(
+        f"Rows by job and outcome ({len(outcomes)} rows, {len(rows)} lines)",
+        ["| Job | Rows | Matrix | Outcome |", "| --- | ---: | --- | --- |", *rows],
+    )
+    return "\n".join(lines)
 
 
 # plans/per-row-reuse.md, 4c: Create/Update Train plans the train's rows (``train`` mode) and records the plan beside
@@ -1675,7 +1794,11 @@ def main(argv: list[str] | None = None) -> int:
             open_jobs = decide_jobs(decisions, _validate_manifest(manifest))
             output.write(f"decide-jobs={json.dumps(open_jobs, separators=(',', ':'))}\n")
     with Path(args.summary).open("a") as summary:
-        summary.write(_summary(outcomes, reused_jobs, runs_url, development=development, note=note))
+        summary.write(
+            _summary(
+                outcomes, reused_jobs, runs_url, development=development, note=note, condensed=args.mode != "train"
+            )
+        )
     return 0
 
 

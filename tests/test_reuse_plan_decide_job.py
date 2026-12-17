@@ -286,7 +286,7 @@ def test_cli_job_mode_writes_the_rows_that_build(store, tmp_path, monkeypatch):
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert json.loads(outputs["matrix"]) == {"include": rows("amd64")}  # noqa: S101
     assert outputs["build"] == "true"  # noqa: S101
-    assert "| kvikio--cpp-build | 13.4.3, 3.12, arm64 | reused from" in summary.read_text()  # noqa: S101
+    assert "| kvikio--cpp-build | 1 | CUDA 13.4.3 · Python 3.12 · arch arm64 | reused from" in summary.read_text()  # noqa: S101
 
 
 def test_cli_run_mode_names_the_jobs_to_decide_again(store, tmp_path, monkeypatch):

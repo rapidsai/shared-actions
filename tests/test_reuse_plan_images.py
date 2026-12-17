@@ -374,7 +374,10 @@ def test_cli_writes_the_image_map(store, tmp_path, cli_store):
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert json.loads(outputs["image-map"]) == IMAGES  # noqa: S101
     assert IMAGE_JOB_ID in json.loads(outputs["reused-jobs"])  # noqa: S101
-    assert "| ci-imgs--candidate-images | ci-conda 13.4.3, 3.12, amd64 | reused from [run 400.1]" in summary.read_text()  # noqa: S101
+    (image_line,) = [line for line in summary.read_text().splitlines() if "| ci-imgs--candidate-images |" in line]
+    assert "image ci-conda · CUDA 13.4.3 · Python 3.12 · arch amd64" in image_line  # noqa: S101
+    run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
+    assert image_line.endswith(f"| reused from {run_link} |")  # noqa: S101
 
 
 def test_the_action_outputs_the_image_map_and_defaults_to_an_empty_given_map():

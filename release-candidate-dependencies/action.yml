@@ -37,11 +37,20 @@ inputs:
     required: false
     default: reusable
   arch:
-    description: Canonical RAPIDS architecture for this job matrix.
-    required: true
+    description: Canonical RAPIDS architecture for this job matrix. Required unless train-inputs-only is true.
+    required: false
+    default: ""
   cuda-version:
-    description: CUDA version for this job matrix.
-    required: true
+    description: CUDA version for this job matrix. Required unless train-inputs-only is true.
+    required: false
+    default: ""
+  train-inputs-only:
+    description: >-
+      'true' for a job that publishes from the train but builds and installs nothing (docker's multiarch manifest
+      job): verify the train and export only the implementation revisions and source and build input records the
+      catalog upload needs. It takes no row inputs and prepares no Conda channel.
+    required: false
+    default: "false"
   python-version:
     description: Python version for this job matrix.
     required: false
@@ -146,6 +155,7 @@ runs:
         RELEASE_CANDIDATE_ARTIFACT_FAMILY: ${{ inputs.artifact-family }}
         RELEASE_CANDIDATE_UNIT_ID: ${{ inputs.candidate-unit-id }}
         RELEASE_CANDIDATE_IMPLEMENTATION_MODE: ${{ inputs.implementation-mode }}
+        RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY: ${{ inputs.train-inputs-only }}
         RELEASE_CANDIDATE_ARCH: ${{ inputs.arch }}
         RELEASE_CANDIDATE_CUDA_VERSION: ${{ inputs.cuda-version }}
         RELEASE_CANDIDATE_PYTHON_VERSION: ${{ inputs.python-version }}

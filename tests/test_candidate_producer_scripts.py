@@ -66,9 +66,10 @@ def test_setup_captures_the_producer_for_the_generated_downloader_and_never_the_
     assert 'repository="${producer_repository#*/}"' in text
     assert 'repository="${producer_repository##*/}"' in text
     assert "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}:${producer_repository##*/}" in text
-    # Only the required-variable list, the producer default and two usage labels may name the run repository.
+    # Only the required-variable list, the producer default and three usage labels may name the run repository
+    # (the third is train-inputs-only setup's shared-actions check).
     uses = [line.strip().split("=")[0].split(" ")[0] for line in text.splitlines() if "GITHUB_REPOSITORY" in line]
-    assert len(uses) == 4
+    assert len(uses) == 5
     assert [line for line in text.splitlines() if line.strip() == '"${GITHUB_REPOSITORY}"'] != []
 
 

@@ -21,9 +21,40 @@ require_value() {
   fi
 }
 
-for value in GITHUB_ENV GITHUB_PATH RUNNER_TEMP GITHUB_REPOSITORY RELEASE_CANDIDATE_BUCKET RELEASE_CANDIDATE_TRAIN_PREFIX RELEASE_CANDIDATE_TRAIN_SHA256 RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL RELEASE_CANDIDATE_ARTIFACT_FAMILY RELEASE_CANDIDATE_ARCH RELEASE_CANDIDATE_CUDA_VERSION; do
+for value in GITHUB_ENV GITHUB_PATH RUNNER_TEMP GITHUB_REPOSITORY RELEASE_CANDIDATE_BUCKET RELEASE_CANDIDATE_TRAIN_PREFIX RELEASE_CANDIDATE_TRAIN_SHA256 RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL RELEASE_CANDIDATE_ARTIFACT_FAMILY; do
   require_value "${value}" "${!value:-}"
 done
+# Train-inputs-only setup is for a job that publishes from the train but builds and installs nothing, such as
+# docker's multiarch manifest job: it verifies the train and exports the implementation revisions and the source and
+# build input records the catalog upload needs, then stops before staging any package (release run 50096370162 ran
+# that job without setup, and its upload had none of them). It has no matrix row, so every row input is refused.
+train_inputs_only="${RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY:-false}"
+if [[ "${train_inputs_only}" != "true" && "${train_inputs_only}" != "false" ]]; then
+  echo "RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY must be true or false" >&2
+  exit 1
+fi
+if [[ "${train_inputs_only}" == "true" ]]; then
+  for row_input in \
+    arch:RELEASE_CANDIDATE_ARCH cuda-version:RELEASE_CANDIDATE_CUDA_VERSION \
+    python-version:RELEASE_CANDIDATE_PYTHON_VERSION row-entrypoint:RELEASE_CANDIDATE_ROW_ENTRYPOINT \
+    row-identity:RELEASE_CANDIDATE_ROW_IDENTITY row-matrix:RELEASE_CANDIDATE_ROW_MATRIX \
+    image-row:RELEASE_CANDIDATE_IMAGE_ROW image-preflight-file:RELEASE_CANDIDATE_IMAGE_PREFLIGHT_FILE \
+    consumer-id:RELEASE_CANDIDATE_CONSUMER_ID runtime-image-reference:RELEASE_CANDIDATE_RUNTIME_IMAGE_REFERENCE; do
+    variable="${row_input#*:}"
+    if [[ -n "${!variable:-}" ]]; then
+      echo "train-inputs-only setup takes no ${row_input%%:*}" >&2
+      exit 1
+    fi
+  done
+  if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" != "false" ]]; then
+    echo "train-inputs-only setup prepares no Conda channel" >&2
+    exit 1
+  fi
+else
+  for value in RELEASE_CANDIDATE_ARCH RELEASE_CANDIDATE_CUDA_VERSION; do
+    require_value "${value}" "${!value:-}"
+  done
+fi
 if [[ ! "${RELEASE_CANDIDATE_TRAIN_SHA256}" =~ ^[[:xdigit:]]{64}$ ]]; then
   echo "RELEASE_CANDIDATE_TRAIN_SHA256 must be a SHA-256 digest" >&2
   exit 1
@@ -100,11 +131,66 @@ if [[ -n "${image_preflight_file}" || -n "${image_preflight_consumer}" || -n "${
   fi
 fi
 
+# The train's locked shared-workflows, shared-actions and gha-tools revisions and repositories.
+read_build_implementation_revisions() {
+  build_implementation_revisions="$(jq -ceS '
+    .build_implementation_revisions as $revisions
+    | if ($revisions | type) != "object" then error("build implementation revisions must be an object")
+      elif (["gha-tools", "shared-actions", "shared-workflows"] | all(.[]; . as $name | $revisions | has($name))) | not
+        then error("missing required build implementation revision")
+      elif ($revisions | all(to_entries[]; (.key | type) == "string" and (.value | type) == "string" and (.value | test("^[0-9a-f]{40}$"))))
+        then $revisions
+      else error("invalid build implementation revision")
+      end
+  ' "${workspace}/release-train.json")" || {
+    echo "release train must lock shared-workflows, shared-actions, and gha-tools; regenerate the train" >&2
+    exit 1
+  }
+  build_implementation_repositories="$(jq -ceS '
+    (.build_implementation_repositories // {
+      "gha-tools": "rapidsai/gha-tools",
+      "shared-actions": "rapidsai/shared-actions",
+      "shared-workflows": "rapidsai/shared-workflows"
+    }) as $repositories
+    | if ($repositories | type) != "object" then error("build implementation repositories must be an object")
+      elif (["gha-tools", "shared-actions", "shared-workflows"] | sort) != ($repositories | keys | sort)
+        then error("build implementation repositories must name exactly the supported tools")
+      elif ($repositories | all(to_entries[];
+        (.key | type) == "string"
+        and (.value | type) == "string"
+        and (.value | test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))))
+        and ($repositories["gha-tools"] | endswith("/gha-tools"))
+        and ($repositories["shared-actions"] | endswith("/shared-actions"))
+        and ($repositories["shared-workflows"] | endswith("/shared-workflows"))
+        then $repositories
+      else error("invalid build implementation repository")
+      end
+  ' "${workspace}/release-train.json")" || {
+    echo "release train has invalid build_implementation_repositories" >&2
+    exit 1
+  }
+}
+
+require_expected_revision() {
+  local label="$1"
+  local expected_repository="$2"
+  local expected_revision="$3"
+  local actual_repository="$4"
+  local actual_revision="$5"
+  local usage_repository="$6"
+  if [[ "${actual_repository}" != "${expected_repository}" || "${actual_revision}" != "${expected_revision}" ]]; then
+    echo "${label} usage in ${usage_repository} does not match the frozen release train: train expects ${expected_repository}@${expected_revision:0:8}, got ${actual_repository}@${actual_revision:0:8}" >&2
+    exit 1
+  fi
+}
+
 root="s3://${RELEASE_CANDIDATE_BUCKET}/${RELEASE_CANDIDATE_TRAIN_PREFIX}/${RELEASE_CANDIDATE_TRAIN_SHA256}"
 repository="${producer_repository#*/}"
-cuda_major="${RELEASE_CANDIDATE_CUDA_VERSION%%.*}"
-conda_platform="$(conda_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
-wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
+if [[ "${train_inputs_only}" != "true" ]]; then
+  cuda_major="${RELEASE_CANDIDATE_CUDA_VERSION%%.*}"
+  conda_platform="$(conda_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
+  wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
+fi
 workspace="${RUNNER_TEMP}/release-candidate-dependencies"
 channel="${workspace}/conda-channel"
 wheelhouse="${workspace}/wheelhouse"
@@ -128,6 +214,38 @@ actual_train_sha256="$(jq -cSj 'del(.train_sha256)' "${workspace}/release-train.
 if [[ "${actual_train_sha256}" != "${RELEASE_CANDIDATE_TRAIN_SHA256}" ]]; then
   echo "stored release train does not match RELEASE_CANDIDATE_TRAIN_SHA256" >&2
   exit 1
+fi
+if [[ "${train_inputs_only}" == "true" ]]; then
+  read_build_implementation_revisions
+  require_expected_revision \
+    "shared-actions" \
+    "$(jq -r '."shared-actions"' <<<"${build_implementation_repositories}")" \
+    "$(jq -r '."shared-actions"' <<<"${build_implementation_revisions}")" \
+    "${RELEASE_CANDIDATE_SHARED_ACTIONS_REPOSITORY:-}" \
+    "${RELEASE_CANDIDATE_SHARED_ACTIONS_REVISION:-}" \
+    "${RELEASE_CANDIDATE_SHARED_WORKFLOWS_REPOSITORY:-${GITHUB_REPOSITORY}}"
+  candidate_source_inputs="${workspace}/candidate-source-inputs.json"
+  candidate_build_inputs="${workspace}/candidate-build-inputs.json"
+  bash "${script_directory}/write-source-inputs.sh" \
+    --train "${workspace}/release-train.json" \
+    --output "${candidate_source_inputs}" \
+    --target-unit "${candidate_unit_id}"
+  python3 "${script_directory}/row_key_inputs.py" build-inputs \
+    --train "${workspace}/release-train.json" \
+    --source-inputs "${candidate_source_inputs}" >"${candidate_build_inputs}"
+  # The job installs no gha-tools; the upload checks this against the train, which is where it comes from.
+  {
+    printf 'RELEASE_CANDIDATE_BUCKET=%s\n' "${RELEASE_CANDIDATE_BUCKET}"
+    printf 'RELEASE_CANDIDATE_TRAIN_PREFIX=%s\n' "${RELEASE_CANDIDATE_TRAIN_PREFIX}"
+    printf 'RELEASE_CANDIDATE_TRAIN_SHA256=%s\n' "${RELEASE_CANDIDATE_TRAIN_SHA256}"
+    printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REVISIONS=%s\n' "${build_implementation_revisions}"
+    printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES=%s\n' "${build_implementation_repositories}"
+    printf 'RELEASE_CANDIDATE_GHA_TOOLS_REVISION=%s\n' "$(jq -r '."gha-tools"' <<<"${build_implementation_revisions}")"
+    printf 'RELEASE_CANDIDATE_BUILD_INPUTS=%s\n' "${candidate_build_inputs}"
+    printf 'RELEASE_CANDIDATE_SOURCE_INPUTS=%s\n' "${candidate_source_inputs}"
+    printf 'RAPIDS_RELEASE_CANDIDATE_TRAIN_FILE=%s\n' "${workspace}/release-train.json"
+  } >>"${GITHUB_ENV}"
+  exit 0
 fi
 dependency_summary="$(jq -cer --arg target "${candidate_unit_id}" '
   (.release_units | map({key: .id, value: .}) | from_entries) as $units
@@ -180,42 +298,7 @@ if [[ -n "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" ]]; then
 fi
 bash "${script_directory}/prepare-rapids-cmake.sh" "${rapids_cmake_sha}" "${rapids_cmake_source}" \
   "${require_staged_rapids_cmake}"
-build_implementation_revisions="$(jq -ceS '
-  .build_implementation_revisions as $revisions
-  | if ($revisions | type) != "object" then error("build implementation revisions must be an object")
-    elif (["gha-tools", "shared-actions", "shared-workflows"] | all(.[]; . as $name | $revisions | has($name))) | not
-      then error("missing required build implementation revision")
-    elif ($revisions | all(to_entries[]; (.key | type) == "string" and (.value | type) == "string" and (.value | test("^[0-9a-f]{40}$"))))
-      then $revisions
-    else error("invalid build implementation revision")
-    end
-' "${workspace}/release-train.json")" || {
-  echo "release train must lock shared-workflows, shared-actions, and gha-tools; regenerate the train" >&2
-  exit 1
-}
-build_implementation_repositories="$(jq -ceS '
-  (.build_implementation_repositories // {
-    "gha-tools": "rapidsai/gha-tools",
-    "shared-actions": "rapidsai/shared-actions",
-    "shared-workflows": "rapidsai/shared-workflows"
-  }) as $repositories
-  | if ($repositories | type) != "object" then error("build implementation repositories must be an object")
-    elif (["gha-tools", "shared-actions", "shared-workflows"] | sort) != ($repositories | keys | sort)
-      then error("build implementation repositories must name exactly the supported tools")
-    elif ($repositories | all(to_entries[];
-      (.key | type) == "string"
-      and (.value | type) == "string"
-      and (.value | test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))))
-      and ($repositories["gha-tools"] | endswith("/gha-tools"))
-      and ($repositories["shared-actions"] | endswith("/shared-actions"))
-      and ($repositories["shared-workflows"] | endswith("/shared-workflows"))
-      then $repositories
-    else error("invalid build implementation repository")
-    end
-' "${workspace}/release-train.json")" || {
-  echo "release train has invalid build_implementation_repositories" >&2
-  exit 1
-}
+read_build_implementation_revisions
 gha_tools_revision="$(jq -r '."gha-tools"' <<<"${build_implementation_revisions}")"
 shared_actions_revision="$(jq -r '."shared-actions"' <<<"${build_implementation_revisions}")"
 shared_workflows_revision="$(jq -r '."shared-workflows"' <<<"${build_implementation_revisions}")"
@@ -248,18 +331,6 @@ source_manifest="${workspace}/source-manifest.json"
 python3 "${script_directory}/write_source_manifest.py" \
   --train "${workspace}/release-train.json" --output "${source_manifest}"
 
-require_expected_revision() {
-  local label="$1"
-  local expected_repository="$2"
-  local expected_revision="$3"
-  local actual_repository="$4"
-  local actual_revision="$5"
-  local usage_repository="$6"
-  if [[ "${actual_repository}" != "${expected_repository}" || "${actual_revision}" != "${expected_revision}" ]]; then
-    echo "${label} usage in ${usage_repository} does not match the frozen release train: train expects ${expected_repository}@${expected_revision:0:8}, got ${actual_repository}@${actual_revision:0:8}" >&2
-    exit 1
-  fi
-}
 
 require_expected_revision \
   "shared-actions" \

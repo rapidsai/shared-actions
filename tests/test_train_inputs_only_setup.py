@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -140,6 +141,7 @@ def test_train_inputs_only_exports_what_the_catalog_upload_needs_from_the_train_
     }
     assert exports["RELEASE_CANDIDATE_GHA_TOOLS_REVISION"] == REVISIONS["gha-tools"]  # noqa: S101
     assert exports["RELEASE_CANDIDATE_TRAIN_SHA256"] == _train()["train_sha256"]  # noqa: S101
+    assert exports["RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY"] == "true"  # noqa: S101
     # Nothing is installed, so there are no upstream inputs and no package channel or wheelhouse.
     assert "RELEASE_CANDIDATE_UPSTREAM_INPUTS" not in exports  # noqa: S101
     assert not [name for name in exports if "CONDA" in name or "PIP" in name or "UV_" in name]  # noqa: S101
@@ -148,15 +150,22 @@ def test_train_inputs_only_exports_what_the_catalog_upload_needs_from_the_train_
     # The records are the ones full setup writes for this unit: same scripts, same train.
     expected_sources = tmp_path / "expected-sources.json"
     subprocess.run(  # noqa: S603
-        ["/bin/bash", str(_SOURCE_INPUTS), "--train", str(train_path), "--output", str(expected_sources)]
-        + ["--target-unit", "container:rapids-docker"],
+        [
+            "/bin/bash",
+            str(_SOURCE_INPUTS),
+            *("--train", str(train_path), "--output", str(expected_sources)),
+            *("--target-unit", "container:rapids-docker"),
+        ],
         check=True,
     )
     sources = Path(exports["RELEASE_CANDIDATE_SOURCE_INPUTS"]).read_text(encoding="utf-8")
     assert json.loads(sources) == json.loads(expected_sources.read_text(encoding="utf-8"))  # noqa: S101
     expected_build = subprocess.run(  # noqa: S603
-        ["python3", str(_ROW_KEY_INPUTS), "build-inputs", "--train", str(train_path)]
-        + ["--source-inputs", str(expected_sources)],
+        [
+            sys.executable,
+            str(_ROW_KEY_INPUTS),
+            *("build-inputs", "--train", str(train_path), "--source-inputs", str(expected_sources)),
+        ],
         check=True,
         capture_output=True,
         text=True,

@@ -244,6 +244,7 @@ if [[ "${train_inputs_only}" == "true" ]]; then
     printf 'RELEASE_CANDIDATE_BUILD_INPUTS=%s\n' "${candidate_build_inputs}"
     printf 'RELEASE_CANDIDATE_SOURCE_INPUTS=%s\n' "${candidate_source_inputs}"
     printf 'RAPIDS_RELEASE_CANDIDATE_TRAIN_FILE=%s\n' "${workspace}/release-train.json"
+    printf 'RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY=true\n'
   } >>"${GITHUB_ENV}"
   exit 0
 fi
@@ -881,6 +882,8 @@ fi
   printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REVISIONS=%s\n' "${build_implementation_revisions}"
   printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES=%s\n' "${build_implementation_repositories}"
   printf 'RELEASE_CANDIDATE_GHA_TOOLS_REVISION=%s\n' "${actual_gha_tools_revision}"
+  # A row's upload must read the train's escrow snapshot; see upload-candidate-s3.sh.
+  printf 'RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY=false\n'
   printf 'RELEASE_CANDIDATE_UPSTREAM_INPUTS=%s\n' "${upstream_inputs}"
   printf 'RELEASE_CANDIDATE_BUILD_INPUTS=%s\n' "${candidate_build_inputs}"
   printf 'RELEASE_CANDIDATE_SOURCE_INPUTS=%s\n' "${candidate_source_inputs}"

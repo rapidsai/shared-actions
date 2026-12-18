@@ -99,6 +99,28 @@ if [[ ! -f "${RELEASE_CANDIDATE_SOURCE_INPUTS}" ]]; then
   echo "RELEASE_CANDIDATE_SOURCE_INPUTS does not name a readable source input record" >&2
   exit 1
 fi
+# Train-inputs-only setup (a job that builds and installs nothing, such as docker's
+# multiarch manifest job) says so here. Such a job has no upstream inputs or row
+# reuse key and reads no package escrow; it is refused if it shows any of them.
+train_inputs_only="${RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY:-false}"
+if [[ "${train_inputs_only}" != "true" && "${train_inputs_only}" != "false" ]]; then
+  echo "RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY must be true or false" >&2
+  exit 1
+fi
+if [[ "${train_inputs_only}" == "true" ]]; then
+  if [[ -n "${PACKAGE_ESCROW_SNAPSHOT:-}" ]]; then
+    echo "a train-inputs-only job installs nothing, but it read package escrow snapshot '${PACKAGE_ESCROW_SNAPSHOT}'" >&2
+    exit 1
+  fi
+  if [[ -n "${RELEASE_CANDIDATE_UPSTREAM_INPUTS:-}" ]]; then
+    echo "a train-inputs-only job has no upstream inputs" >&2
+    exit 1
+  fi
+  if [[ -n "${RELEASE_CANDIDATE_ROW_REUSE_KEY:-}" ]]; then
+    echo "a train-inputs-only job has no row reuse key" >&2
+    exit 1
+  fi
+fi
 # A row reuse key from dependency setup must match its record before anything is
 # uploaded; the index entry under it is written last.
 row_reuse_key="${RELEASE_CANDIDATE_ROW_REUSE_KEY:-}"
@@ -142,14 +164,16 @@ if [[ "${actual_train_sha256}" != "${RELEASE_CANDIDATE_TRAIN_SHA256}" ]]; then
 fi
 # package-escrow-proxy/start.sh exports the snapshot this job read. A row may
 # upload only if it read exactly the snapshot its train names: one that
-# bypassed the escrow, or read another snapshot, built from other packages.
+# bypassed the escrow, or read another snapshot, built from other packages. A
+# train-inputs-only job read none (checked above) and installed nothing, so the
+# train's snapshot does not apply to it (release run 50162321537).
 escrow_snapshot="${PACKAGE_ESCROW_SNAPSHOT:-}"
 train_escrow_snapshot="$(jq -r '.package_escrow.snapshot // ""' "${train_path}")"
 if [[ -n "${escrow_snapshot}" && ! "${escrow_snapshot}" =~ ^[0-9a-f]{64}$ ]]; then
   echo "PACKAGE_ESCROW_SNAPSHOT is not a package escrow snapshot id" >&2
   exit 1
 fi
-if [[ "${escrow_snapshot}" != "${train_escrow_snapshot}" ]]; then
+if [[ "${train_inputs_only}" != "true" && "${escrow_snapshot}" != "${train_escrow_snapshot}" ]]; then
   echo "this row read package escrow snapshot '${escrow_snapshot:-none}', but its train names '${train_escrow_snapshot:-none}'" >&2
   exit 1
 fi

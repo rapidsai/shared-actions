@@ -43,7 +43,9 @@ EMPTY_PAYLOAD_SHA256 = hashlib.sha256(b"").hexdigest()
 
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
 _SHA256 = _SNAPSHOT
-_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+=-]*")
+# A path component may start with "_" (conda-forge's _openmp_mutex, _python_abi3_support) but never with ".",
+# so "." and ".." never pass.
+_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+=-]*")
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 _RANGE = re.compile(r"bytes=[0-9]+-[0-9]*")

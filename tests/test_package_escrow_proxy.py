@@ -97,6 +97,15 @@ def test_credentials_come_from_the_environment_and_a_missing_key_is_an_error():
         (f"/conda/{SNAP}/conda-forge/linux-64/repodata.json", f"index/{SNAP}/conda/conda-forge/linux-64/repodata.json"),
         (f"/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda", "conda/conda-forge/linux-64/zlib-1.conda"),
         (f"/conda/{SNAP}/conda-forge/label/x/noarch/a-1.tar.bz2", "conda/conda-forge/label/x/noarch/a-1.tar.bz2"),
+        # conda-forge names can start with an underscore; every build environment needs _openmp_mutex.
+        (
+            f"/conda/{SNAP}/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda",
+            "conda/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda",
+        ),
+        (
+            f"/conda/{SNAP}/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda",
+            "conda/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda",
+        ),
         (f"/pypi/{SNAP}/simple/", f"index/{SNAP}/pypi/simple/index.html"),
         (f"/pypi/{SNAP}/simple/my-pkg/", f"index/{SNAP}/pypi/simple/my-pkg/index.html"),
         (f"/pypi/{SNAP}/files/ab/{'ab' * 32}/x.whl", f"pypi/ab/{'ab' * 32}/x.whl"),
@@ -115,6 +124,8 @@ def test_map_path_maps_request_paths_to_bucket_keys(path, key):
         f"/conda/{SNAP}/conda-forge/x.conda",
         f"/conda/{SNAP}/../manifests/x.json",
         f"/conda/{SNAP}/conda-forge/linux-64/%2e%2e/x.conda",
+        f"/conda/{SNAP}/conda-forge/linux-64/.hidden.conda",
+        f"/conda/{SNAP}/conda-forge/linux-64/_/../x.conda",
         f"/pypi/{SNAP}/files/zz/zz/x.whl",
         f"/pypi/{SNAP}/files/ab/{'ab' * 32}/x.whl/../../y",
         f"/manifests/{SNAP}.json",

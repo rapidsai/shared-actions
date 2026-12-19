@@ -462,6 +462,37 @@ def test_a_conda_row_holds_the_bootstrap_tools_and_its_own_conda_locks():
     assert locks["wheel"] == []  # noqa: S101
 
 
+def test_a_conda_row_key_holds_its_recipe_test_lock_so_a_changed_test_environment_rebuilds_it():
+    # release-scripts #279 locks the environments recipe tests install (release run 50539268851 failed
+    # rapids-dask-dependency's test on pytest); the next plan refused the receipt (run 50544097709).
+    receipt = locks_receipt()
+    receipt["conda"].append(_conda_lock("kvikio", "linux-64", "12", "test", "e"))
+
+    locks = inputs.row_locks(receipt, **_row())
+
+    assert [record["scope"]["environment"] for record in locks["conda"]] == ["build", "host", "test"]  # noqa: S101
+    changed = _replace(
+        json.loads(json.dumps(receipt)),
+        "conda",
+        lambda record: record["scope"]["environment"] == "test",
+        closure_sha256="f" * 64,
+    )
+    assert inputs.row_locks(changed, **_row()) != locks  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    "environments",
+    [["build"], ["build", "host", "test", "test"], ["build", "host", "run"], ["host", "test"]],
+)
+def test_a_conda_row_refuses_any_other_set_of_conda_locks(environments):
+    receipt = locks_receipt(
+        conda=[_conda_lock("kvikio", "linux-64", "12", environment, "c") for environment in environments]
+    )
+
+    with pytest.raises(ValueError, match=r"one build and one host Conda lock, and at most one test lock"):
+        inputs.row_locks(receipt, **_row())
+
+
 def test_a_wheel_row_holds_only_its_wheel_lock():
     locks = inputs.row_locks(locks_receipt(), **_row("wheel", arch="arm64", cuda_version="13.4.3"))
 
@@ -579,11 +610,11 @@ def test_a_read_the_rows_locks_do_not_cover_fails(reads, row):
         (locks_receipt(), _row("python"), "family"),
         (locks_receipt(), _row(arch="ppc64le"), "architecture"),
         # A conda row whose repository has no locks for its scope, or two of one environment.
-        (locks_receipt(), _row(repository="rapidsai/cuml"), "exactly one"),
+        (locks_receipt(), _row(repository="rapidsai/cuml"), "one build and one host"),
         (
             locks_receipt(conda=[*locks_receipt()["conda"], _conda_lock("kvikio", "linux-64", "12", "host", "9")]),
             _row(),
-            "exactly one",
+            "one build and one host",
         ),
         (locks_receipt(wheel=[]), _row("wheel"), "exactly one"),
         (locks_receipt(bootstrap_conda=[]), _row(), "bootstrap"),

@@ -460,7 +460,7 @@ def test_a_relock_that_leaves_a_rows_own_locks_alone_still_reuses_it(store, tmp_
         # A receipt unlike the one the store fixture already holds for TRAIN, so only this train's staging counts.
         (lambda locks: {**locks, "release_blockers": []}, False, "locks receipt is missing"),
         (lambda locks: {**locks, "release_blockers": []}, b"{}", "does not match the release train"),
-        (lambda locks: {**locks, "conda": locks["conda"][1:]}, None, "exactly one build and one host Conda lock"),
+        (lambda locks: {**locks, "conda": locks["conda"][1:]}, None, "one build and one host Conda lock"),
         (lambda locks: b"not json", None, "locks receipt is not JSON"),
         (lambda locks: b"[]", None, "locks receipt is not an object"),
     ],

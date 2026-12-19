@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Summarize what a job took from the package escrow, from the proxy's request log.
+"""Record what a job took from the package escrow, from the proxy's request log.
 
-The proxy (escrow_proxy.py) appends one JSON line per request. This writes a Markdown table to the step summary and
-prints a ::notice with the snapshot and what it served, plus a ::warning for requests the snapshot could not answer
-(packages it does not hold) and for bucket errors. Installers have no fallback while the proxy runs, so a job that
-succeeded with this report installed only what the report counts. Standard library only, like the proxy.
+The proxy (escrow_proxy.py) appends one JSON line per request. This writes one JSON record for the job: the snapshot,
+the row it was (candidate job, family and matrix), what the escrow served, what it refused and how many bucket reads
+failed. The row adds nothing to the run page; the run's verify job reads every row's record and writes one summary
+(aggregate.py). Installers have no fallback while the proxy runs, so a job that succeeded installed only what its
+record counts. Standard library only, like the proxy.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
 _KINDS = ("conda-index", "conda-package", "pypi-index", "pypi-file", "unmapped")
-LISTED = 20
 
 
 def read_log(path: Path) -> list[dict[str, object]]:
@@ -43,62 +44,47 @@ def read_log(path: Path) -> list[dict[str, object]]:
     return requests
 
 
-def summarize(requests: list[dict[str, object]], snapshot: str) -> tuple[str, list[str]]:
+def record(requests: list[dict[str, object]], snapshot: str, environment: dict[str, str]) -> dict[str, object]:
     served = [entry for entry in requests if entry["status"] in {200, 206} and entry.get("method") == "GET"]
-    packages = {kind: {entry["path"] for entry in served if entry["kind"] == kind} for kind in _KINDS}
-    sent = sum(int(entry["bytes"]) for entry in served)
-    refused = sorted({str(entry["path"]) for entry in requests if entry["status"] == 404})
-    errors = [entry for entry in requests if entry["status"] not in {200, 206, 404}]
-    conda, pypi = len(packages["conda-package"]), len(packages["pypi-file"])
-    rows = [
-        ("conda packages", conda),
-        ("PyPI files", pypi),
-        ("index pages", len(packages["conda-index"]) + len(packages["pypi-index"])),
-        ("refused (not in the snapshot)", len(refused)),
-        ("bucket errors", len(errors)),
-    ]
-    summary = [
-        f"### Package escrow snapshot `{snapshot}`",
-        "",
-        f"Every conda and PyPI download in this job went through the escrow proxy ({sent} bytes served).",
-        "",
-        "| requests | count |",
-        "|---|---:|",
-        *(f"| {label} | {count} |" for label, count in rows),
-        "",
-    ]
-    annotations = [
-        f"::notice title=Package escrow::snapshot {snapshot}: served {conda} conda packages and {pypi} PyPI files"
-    ]
-    if refused:
-        shown = ", ".join(refused[:LISTED]) + (f" and {len(refused) - LISTED} more" if len(refused) > LISTED else "")
-        annotations.append(
-            f"::warning title=Package escrow refused {len(refused)} requests::not in the snapshot: {shown}"
-        )
-        summary += ["Refused (not in the snapshot):", "", *(f"- `{path}`" for path in refused[:LISTED]), ""]
-    if errors:
-        annotations.append(
-            f"::warning title=Package escrow could not read the bucket {len(errors)} times::see the proxy log"
-        )
-    if not conda and not pypi:
-        annotations.append(
-            "::warning title=Package escrow served no package::no conda package or PyPI file came from the escrow"
-        )
-    return "\n".join(summary) + "\n", annotations
+    paths = {kind: {entry["path"] for entry in served if entry["kind"] == kind} for kind in _KINDS}
+    refused = sorted(
+        {(str(entry["kind"]), str(entry["path"])) for entry in requests if entry["status"] == 404},
+        key=lambda item: (item[1], item[0]),
+    )
+    return {
+        "schema_version": 1,
+        "snapshot": snapshot,
+        "attempt": int(environment.get("GITHUB_RUN_ATTEMPT") or 1),
+        "row": {
+            "job": environment.get("RELEASE_CANDIDATE_JOB") or environment.get("GITHUB_JOB", ""),
+            "family": environment.get("RELEASE_CANDIDATE_ARTIFACT_FAMILY", ""),
+            "cuda": environment.get("RELEASE_CANDIDATE_MATRIX_CUDA_VERSION", ""),
+            "python": environment.get("RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION", ""),
+            "arch": environment.get("RELEASE_CANDIDATE_MATRIX_ARCH", ""),
+            "image": environment.get("RELEASE_CANDIDATE_IMAGE_ROW", ""),
+        },
+        "served": {
+            "conda_packages": len(paths["conda-package"]),
+            "pypi_files": len(paths["pypi-file"]),
+            "index_pages": len(paths["conda-index"]) + len(paths["pypi-index"]),
+            "bytes": sum(int(entry["bytes"]) for entry in served),
+        },
+        "refused": [{"kind": kind, "path": path} for kind, path in refused],
+        "errors": sum(1 for entry in requests if entry["status"] not in {200, 206, 404}),
+    }
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--log", required=True, type=Path)
     parser.add_argument("--snapshot", required=True)
-    parser.add_argument("--summary", required=True, type=Path, help="The step summary file to append to.")
+    parser.add_argument("--record", required=True, type=Path, help="Where to write this job's JSON record.")
     arguments = parser.parse_args(argv)
     if not _SNAPSHOT.fullmatch(arguments.snapshot):
         raise SystemExit(f"::error title=Package escrow::snapshot {arguments.snapshot!r} is not valid")
-    summary, annotations = summarize(read_log(arguments.log), arguments.snapshot)
-    with arguments.summary.open("a") as handle:
-        handle.write(summary)
-    print("\n".join(annotations))
+    result = record(read_log(arguments.log), arguments.snapshot, dict(os.environ))
+    arguments.record.parent.mkdir(parents=True, exist_ok=True)
+    arguments.record.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

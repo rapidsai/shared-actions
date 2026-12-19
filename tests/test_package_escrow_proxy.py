@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import os
 import re
 import ssl
 import subprocess
@@ -15,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).parents[1] / "package-escrow-proxy"
 SPEC = importlib.util.spec_from_file_location("escrow_proxy", ROOT / "escrow_proxy.py")
@@ -610,28 +612,40 @@ def test_proxy_logs_every_request_with_its_outcome(served, tmp_path):
     assert requests[2]["path"] == f"/conda/{SNAP}/conda-forge/linux-64/absent-1.conda"
 
 
-def run_report(tmp_path, lines, *, snapshot=SNAP, write_log=True):
-    log, summary = tmp_path / "requests.log", tmp_path / "summary.md"
+ROW_ENV = {
+    "RELEASE_CANDIDATE_JOB": "ucxx--conda-cpp-build",
+    "RELEASE_CANDIDATE_ARTIFACT_FAMILY": "conda",
+    "RELEASE_CANDIDATE_MATRIX_CUDA_VERSION": "12.9.2",
+    "RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION": "3.12",
+    "RELEASE_CANDIDATE_MATRIX_ARCH": "amd64",
+    "RELEASE_CANDIDATE_IMAGE_ROW": "",
+    "GITHUB_JOB": "build",
+    "GITHUB_RUN_ATTEMPT": "2",
+}
+
+
+def run_report(tmp_path, lines, *, snapshot=SNAP, write_log=True, env=None):
+    log, record = tmp_path / "requests.log", tmp_path / "record" / "report.json"
     if write_log:
         log.write_text("".join(json.dumps(line) + "\n" for line in lines))
-    summary.write_text("")
     result = subprocess.run(
-        [sys.executable, str(REPORT), "--log", str(log), "--snapshot", snapshot, "--summary", str(summary)],
+        [sys.executable, str(REPORT), "--log", str(log), "--snapshot", snapshot, "--record", str(record)],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
+        env={"PATH": os.environ["PATH"], **ROW_ENV, **(env or {})},
     )
-    return result, summary.read_text()
+    return result, (json.loads(record.read_text()) if record.is_file() else None)
 
 
 def request(kind, status, path, size=0, method="GET"):
     return {"method": method, "path": path, "kind": kind, "status": status, "bytes": size}
 
 
-def test_report_counts_what_the_escrow_served_and_refused(tmp_path):
+def test_a_row_records_what_the_escrow_served_and_refused_without_annotating_the_run(tmp_path):
     zlib = f"/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda"
-    absent = f"/conda/{SNAP}/conda-forge/linux-64/absent-1.conda"
+    absent = f"/conda/{SNAP}/conda-forge/linux-64/absent-1.0-h0_0.conda"
     wheel = f"/pypi/{SNAP}/files/ab/{'ab' * 32}/pkg-1.0-py3-none-any.whl"
     lines = [
         request("conda-index", 200, f"/conda/{SNAP}/conda-forge/linux-64/repodata.json", 100),
@@ -641,42 +655,178 @@ def test_report_counts_what_the_escrow_served_and_refused(tmp_path):
         request("pypi-index", 200, f"/pypi/{SNAP}/simple/pkg/", 50),
         request("pypi-file", 200, wheel, 1000),
         request("pypi-file", 200, wheel, 0, method="HEAD"),
-        request("unmapped", 404, "/elsewhere"),
+        request("pypi-index", 404, f"/pypi/{SNAP}/simple/librmm-cu12/"),
+        request("conda-package", 502, zlib),
     ]
-    result, summary = run_report(tmp_path, lines)
+
+    result, record = run_report(tmp_path, lines)
+
     assert result.returncode == 0, result.stderr
-    assert f"::notice title=Package escrow::snapshot {SNAP}: served 1 conda packages and 1 PyPI files" in result.stdout
-    assert "::warning title=Package escrow refused 2 requests::" in result.stdout
-    assert absent in result.stdout and "/elsewhere" in result.stdout
-    assert f"### Package escrow snapshot `{SNAP}`" in summary
-    assert "| conda packages | 1 |" in summary and "| PyPI files | 1 |" in summary
-    assert "| refused (not in the snapshot) | 2 |" in summary
+    assert "::" not in result.stdout, "a row adds no annotation; the run's aggregate does"
+    assert record == {
+        "schema_version": 1,
+        "snapshot": SNAP,
+        "attempt": 2,
+        "row": {
+            "job": "ucxx--conda-cpp-build",
+            "family": "conda",
+            "cuda": "12.9.2",
+            "python": "3.12",
+            "arch": "amd64",
+            "image": "",
+        },
+        "served": {"conda_packages": 1, "pypi_files": 1, "index_pages": 2, "bytes": 1164},
+        "refused": [
+            {"kind": "conda-package", "path": absent},
+            {"kind": "pypi-index", "path": f"/pypi/{SNAP}/simple/librmm-cu12/"},
+        ],
+        "errors": 1,
+    }
 
 
-def test_report_warns_when_the_escrow_served_no_package(tmp_path):
-    result, summary = run_report(tmp_path, [request("pypi-index", 200, f"/pypi/{SNAP}/simple/", 5)])
+def test_a_row_without_the_candidate_job_name_records_its_github_job(tmp_path):
+    result, record = run_report(tmp_path, [], env={"RELEASE_CANDIDATE_JOB": ""})
     assert result.returncode == 0, result.stderr
-    assert "::warning title=Package escrow served no package::" in result.stdout
-    assert "| conda packages | 0 |" in summary
-
-
-def test_report_counts_bucket_errors_apart_from_refusals(tmp_path):
-    zlib = f"/conda/{SNAP}/conda-forge/linux-64/zlib-1.conda"
-    result, summary = run_report(tmp_path, [request("conda-package", 502, zlib)])
-    assert "| bucket errors | 1 |" in summary and "| refused (not in the snapshot) | 0 |" in summary
-    assert "::warning title=Package escrow could not read the bucket 1 times::" in result.stdout
+    assert record["row"]["job"] == "build"
 
 
 def test_report_fails_when_the_proxy_left_no_log(tmp_path):
-    result, summary = run_report(tmp_path, [], write_log=False)
+    result, record = run_report(tmp_path, [], write_log=False)
     assert result.returncode != 0
-    assert "no request log" in result.stdout + result.stderr and summary == ""
+    assert "no request log" in result.stdout + result.stderr and record is None
 
 
 def test_report_refuses_a_malformed_log_line(tmp_path):
     (tmp_path / "requests.log").write_text("not json\n")
-    result, _summary = run_report(tmp_path, [], write_log=False)
-    assert result.returncode != 0 and "requests.log line 1" in result.stdout + result.stderr
+    result, record = run_report(tmp_path, [], write_log=False)
+    assert result.returncode != 0 and "requests.log line 1" in result.stdout + result.stderr and record is None
+
+
+# ----- aggregate: one summary for the run instead of one per row ------------------------------------------------------
+
+AGGREGATE = ROOT / "aggregate.py"
+OTHER = "b" * 64
+
+
+def record(
+    job, family, *, conda=0, pypi=0, refused=(), errors=0, attempt=1, snapshot=SNAP, cuda="12.9.2", arch="amd64"
+):
+    return {
+        "schema_version": 1,
+        "snapshot": snapshot,
+        "attempt": attempt,
+        "row": {"job": job, "family": family, "cuda": cuda, "python": "3.12", "arch": arch, "image": ""},
+        "served": {"conda_packages": conda, "pypi_files": pypi, "index_pages": 1, "bytes": 1},
+        "refused": [{"kind": kind, "path": path} for kind, path in refused],
+        "errors": errors,
+    }
+
+
+def run_aggregate(tmp_path, records, *, snapshot=SNAP):
+    directory = tmp_path / "records"
+    directory.mkdir(exist_ok=True)
+    for index, item in enumerate(records):
+        (directory / f"package-escrow-report-{index}").mkdir()
+        (directory / f"package-escrow-report-{index}" / "report.json").write_text(json.dumps(item))
+    train = tmp_path / "release-train.json"
+    train.write_text(
+        json.dumps(
+            {
+                "package_escrow": {"snapshot": snapshot},
+                "release_units": [{"packages": ["librmm", "rmm"]}, {"packages": ["libraft"]}, {"packages": []}],
+            }
+        )
+    )
+    summary = tmp_path / "summary.md"
+    summary.write_text("")
+    result = subprocess.run(
+        [sys.executable, str(AGGREGATE), "--records", str(directory), "--train", str(train), "--summary", str(summary)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return result, summary.read_text()
+
+
+def pypi_refusal(name):
+    return ("pypi-index", f"/pypi/{SNAP}/simple/{name}/")
+
+
+def test_the_run_gets_one_table_and_the_train_own_refusals_are_not_warnings(tmp_path):
+    records = [
+        record("rmm--conda-cpp-build", "conda", conda=40),
+        record("rmm--conda-cpp-build", "conda", conda=41, arch="arm64"),
+        record("rmm--wheel-build", "wheel", pypi=6, refused=[pypi_refusal("librmm-cu12"), pypi_refusal("pip")]),
+        record("raft--wheel-build", "wheel", pypi=9, refused=[pypi_refusal("libraft-cu13"), pypi_refusal("rmm-cu13")]),
+    ]
+
+    result, summary = run_aggregate(tmp_path, records)
+
+    assert result.returncode == 0, result.stderr
+    assert f"### Package escrow snapshot `{SNAP}`" in summary
+    assert "| conda | 2 | 81 | 0 | 0 |" in summary
+    assert "| wheel | 2 | 0 | 15 | 0 |" in summary
+    assert "librmm-cu12" in summary and "built by this train" in summary
+    warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning")]
+    assert warnings == ["::warning title=Package escrow refused 1 packages::pip (1 rows); see the run summary"]
+
+
+def test_conda_rows_that_took_nothing_from_the_escrow_are_one_warning(tmp_path):
+    records = [record(f"job{index}--conda-cpp-build", "conda", conda=0) for index in range(3)]
+    records.append(record("ok--conda-python-build", "conda", conda=12))
+
+    result, summary = run_aggregate(tmp_path, records)
+
+    assert result.returncode == 0, result.stderr
+    warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning")]
+    assert warnings == [
+        "::warning title=Package escrow served no conda package::3 of 4 conda rows took no conda package "
+        "from the escrow; see the run summary"
+    ]
+    assert "| conda | 4 | 12 | 0 | 3 |" in summary
+
+
+def test_bucket_errors_are_one_warning(tmp_path):
+    result, _ = run_aggregate(
+        tmp_path, [record("a", "conda", conda=1, errors=2), record("b", "conda", conda=1, errors=1)]
+    )
+    warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning")]
+    assert warnings == [
+        "::warning title=Package escrow could not read the bucket 3 times::in 2 rows; see the proxy logs"
+    ]
+
+
+def test_a_rerun_row_counts_once_with_its_latest_attempt(tmp_path):
+    records = [
+        record("a--conda-cpp-build", "conda", conda=0, attempt=1),
+        record("a--conda-cpp-build", "conda", conda=5, attempt=2),
+    ]
+
+    result, summary = run_aggregate(tmp_path, records)
+
+    assert result.returncode == 0, result.stderr
+    assert "| conda | 1 | 5 | 0 | 0 |" in summary
+    assert "::warning" not in result.stdout
+
+
+def test_a_record_from_another_snapshot_fails_the_aggregate(tmp_path):
+    result, summary = run_aggregate(
+        tmp_path, [record("a", "conda", conda=1), record("b", "conda", conda=1, snapshot=OTHER)]
+    )
+    assert result.returncode != 0
+    assert OTHER in result.stdout + result.stderr and summary == ""
+
+
+def test_an_unreadable_record_fails_the_aggregate(tmp_path):
+    result, summary = run_aggregate(tmp_path, [{"schema_version": 9}])
+    assert result.returncode != 0 and summary == ""
+
+
+def test_no_records_is_said_plainly_and_is_not_an_error(tmp_path):
+    result, summary = run_aggregate(tmp_path, [])
+    assert result.returncode == 0, result.stderr
+    assert "No build row reported" in summary and "::warning" not in result.stdout
 
 
 def test_start_script_hands_the_report_its_log_and_snapshot(tmp_path, fake_s3, test_ca):
@@ -690,8 +840,22 @@ def test_start_script_hands_the_report_its_log_and_snapshot(tmp_path, fake_s3, t
         stop_proxy(result)
 
 
-def test_report_action_runs_only_when_the_proxy_started_and_writes_the_step_summary():
-    action = (ROOT / "report" / "action.yml").read_text()
-    assert "if: env.PACKAGE_ESCROW_REQUEST_LOG != ''" in action
-    assert '"${ACTION_PATH}/../report.py" --log "${PACKAGE_ESCROW_REQUEST_LOG}"' in action
-    assert '--snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --summary "${GITHUB_STEP_SUMMARY}"' in action
+def test_report_action_records_and_uploads_only_when_the_proxy_started():
+    action = yaml.safe_load((ROOT / "report" / "action.yml").read_text())
+    steps = action["runs"]["steps"]
+    assert all(step.get("if", "").startswith("env.PACKAGE_ESCROW_REQUEST_LOG != ''") for step in steps)
+    record, upload = steps
+    assert '--record "${RUNNER_TEMP}/package-escrow/report/report.json"' in record["run"]
+    assert "GITHUB_STEP_SUMMARY" not in record["run"]
+    assert upload["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    assert upload["with"]["name"] == "${{ steps.record.outputs.artifact }}"
+    assert upload["with"]["if-no-files-found"] == "error"
+
+
+def test_summarize_action_downloads_every_row_record_and_aggregates_them():
+    action = yaml.safe_load((ROOT / "summarize" / "action.yml").read_text())
+    download, aggregate = action["runs"]["steps"]
+    assert download["uses"] == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+    assert download["with"]["pattern"] == "package-escrow-report-*"
+    assert '"${ACTION_PATH}/../aggregate.py"' in aggregate["run"]
+    assert '--summary "${GITHUB_STEP_SUMMARY}"' in aggregate["run"]

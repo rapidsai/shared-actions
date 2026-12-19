@@ -1,0 +1,27 @@
+name: Summarize what a release run took from the package escrow
+description: >-
+  Download every package-escrow-report-* artifact the run's build rows uploaded (package-escrow-proxy/report) and
+  write one summary for the run: a table per artifact family, the train's own packages a row asked for, and at most
+  three warnings. Fails on a record for another snapshot than the train's.
+
+inputs:
+  train:
+    description: Path to the run's release-train.json.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download the rows' escrow records
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: package-escrow-report-*
+        path: ${{ runner.temp }}/package-escrow-records
+    - name: Write the run's escrow summary
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TRAIN: ${{ inputs.train }}
+      run: |
+        python3 "${ACTION_PATH}/../aggregate.py" --records "${RUNNER_TEMP}/package-escrow-records" \
+          --train "${TRAIN}" --summary "${GITHUB_STEP_SUMMARY}"

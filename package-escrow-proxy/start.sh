@@ -93,7 +93,7 @@ url="http://127.0.0.1:$(< "${workdir}/port")"
   # refuses a remote channel that is not one of these.
   printf 'PACKAGE_ESCROW_RATTLER_CONFIG=%s\n' "${workdir}/pixi-home/config.toml"
   printf 'PACKAGE_ESCROW_CONDA_CHANNELS=%s\n' "${channels[*]}"
-  # The report action (package-escrow-proxy/report) reads these to summarize what the job took from the escrow.
+  # The report action (package-escrow-proxy/report) reads these to record what the job took from the escrow.
   printf 'PACKAGE_ESCROW_REQUEST_LOG=%s\n' "${workdir}/requests.log"
   printf 'PACKAGE_ESCROW_SNAPSHOT=%s\n' "${SNAPSHOT}"
   printf 'UV_DEFAULT_INDEX=%s/pypi/%s/simple\n' "${url}" "${SNAPSHOT}"

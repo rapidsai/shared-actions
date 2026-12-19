@@ -1,18 +1,31 @@
 name: Report what the job took from the package escrow
 description: >-
-  Summarize the escrow proxy's request log in the step summary, with a notice naming the snapshot and the packages it
-  served and a warning for requests the snapshot could not answer. Does nothing in a job that never started the proxy
-  (package-escrow-proxy or release-candidate-dependencies with the escrow inputs), so it can run unconditionally,
-  typically with if: always(). Fails when the proxy started but left no request log.
+  Record the escrow proxy's request log as one JSON record for this job (report.py) and upload it as a
+  package-escrow-report-* artifact, which the run's verify job aggregates into one summary
+  (package-escrow-proxy/summarize). Adds no annotation or step summary of its own. Does nothing in a job that never
+  started the proxy (package-escrow-proxy or release-candidate-dependencies with the escrow inputs), so it can run
+  unconditionally, typically with if: always(). Fails when the proxy started but left no request log.
 
 runs:
   using: composite
   steps:
-    - name: Summarize the escrow requests
+    - name: Record the escrow requests
+      id: record
       if: env.PACKAGE_ESCROW_REQUEST_LOG != ''
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         python3 "${ACTION_PATH}/../report.py" --log "${PACKAGE_ESCROW_REQUEST_LOG}" \
-          --snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --summary "${GITHUB_STEP_SUMMARY}"
+          --snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --record "${RUNNER_TEMP}/package-escrow/report/report.json"
+        # Unique per job and attempt; the aggregate keeps a re-run row's latest attempt.
+        printf 'artifact=package-escrow-report-%s-%s\n' "${GITHUB_RUN_ATTEMPT}" \
+          "$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" >> "${GITHUB_OUTPUT}"
+    - name: Upload the escrow record for the run summary
+      if: env.PACKAGE_ESCROW_REQUEST_LOG != '' && steps.record.outputs.artifact != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.record.outputs.artifact }}
+        path: ${{ runner.temp }}/package-escrow/report/report.json
+        if-no-files-found: error
+        retention-days: 14

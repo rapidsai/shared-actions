@@ -89,6 +89,10 @@ url="http://127.0.0.1:$(< "${workdir}/port")"
 # to conda.anaconda.org); uv and pip read one index, and any extra index is cleared so nothing else is tried.
 {
   printf 'PIXI_HOME=%s\n' "${workdir}/pixi-home"
+  # rattler-build does not read PIXI_HOME: the candidate rattler-build wrapper passes this file as --config-file and
+  # refuses a remote channel that is not one of these.
+  printf 'PACKAGE_ESCROW_RATTLER_CONFIG=%s\n' "${workdir}/pixi-home/config.toml"
+  printf 'PACKAGE_ESCROW_CONDA_CHANNELS=%s\n' "${channels[*]}"
   # The report action (package-escrow-proxy/report) reads these to summarize what the job took from the escrow.
   printf 'PACKAGE_ESCROW_REQUEST_LOG=%s\n' "${workdir}/requests.log"
   printf 'PACKAGE_ESCROW_SNAPSHOT=%s\n' "${SNAPSHOT}"

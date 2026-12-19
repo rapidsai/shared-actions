@@ -504,6 +504,10 @@ def test_action_script_starts_the_proxy_and_configures_pixi_and_uv(tmp_path, fak
         exported = dict(line.split("=", 1) for line in github_env.read_text().splitlines())
         assert exported["UV_DEFAULT_INDEX"] == values["pypi-index"] == exported["PIP_INDEX_URL"]
         assert exported["PIXI_HOME"] == str(runner_temp / "package-escrow/pixi-home")
+        # rattler-build reads no PIXI_HOME config, so the candidate wrapper passes this file as --config-file and
+        # refuses any remote channel outside this list.
+        assert exported["PACKAGE_ESCROW_RATTLER_CONFIG"] == str(runner_temp / "package-escrow/pixi-home/config.toml")
+        assert exported["PACKAGE_ESCROW_CONDA_CHANNELS"] == "conda-forge rapidsai"
         assert exported["UV_EXTRA_INDEX_URL"] == "" and exported["PIP_EXTRA_INDEX_URL"] == ""
         assert get(f"{url}/pypi/{SNAP}/simple/").read() == b"<html></html>"
         arguments = (tmp_path / "proxy-args").read_text().splitlines()

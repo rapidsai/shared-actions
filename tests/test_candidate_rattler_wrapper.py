@@ -165,3 +165,111 @@ def test_candidate_build_refuses_train_variants_that_mix_operator_spellings(tmp_
         pytest.fail("candidate wrapper forwarded a build after refusing the recipe")
     if list(recipe_directory.parent.glob(".libnvforest.release-candidate-*")):
         pytest.fail("candidate wrapper wrote a disposable recipe before refusing it")
+
+
+def _escrow(tmp_path, environment, channels="conda-forge rapidsai"):
+    config = tmp_path / "package-escrow/pixi-home/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '[mirrors]\n"https://conda.anaconda.org/conda-forge" = ["http://127.0.0.1:1/conda/s/conda-forge"]\n'
+    )
+    return config, {
+        **environment,
+        "PACKAGE_ESCROW_SNAPSHOT": "a" * 64,
+        "PACKAGE_ESCROW_RATTLER_CONFIG": str(config),
+        "PACKAGE_ESCROW_CONDA_CHANNELS": channels,
+    }
+
+
+def _run(wrapper, environment, arguments):
+    return subprocess.run(  # noqa: S603
+        ["/bin/bash", str(wrapper), *arguments], env=environment, check=False, capture_output=True, text=True
+    )
+
+
+def test_an_escrowed_build_reads_its_conda_channels_only_through_the_escrow_mirrors(candidate_wrapper, tmp_path):
+    # rattler-build does not read PIXI_HOME/config.toml, so without --config-file it resolved straight from
+    # conda.anaconda.org while the escrow proxy served nothing (release run 50517240593).
+    wrapper, environment = candidate_wrapper
+    config, environment = _escrow(tmp_path, environment)
+    arguments = [
+        "build",
+        "--experimental",
+        "--channel",
+        "/candidate/channel",
+        "--channel",
+        "file:///candidate/lock",
+        "--channel",
+        "conda-forge",
+        "-c",
+        "https://conda.anaconda.org/rapidsai/",
+        "--channel=conda-forge",
+    ]
+
+    result = _run(wrapper, environment, arguments)
+
+    if not (result.returncode == 0):
+        pytest.fail(result.stderr)
+    if not (result.stdout.splitlines() == [*arguments, "--config-file", str(config)]):
+        pytest.fail('expected: result.stdout.splitlines() == [*arguments, "--config-file", str(config)]')
+
+
+@pytest.mark.parametrize(
+    "channel",
+    ["nvidia", "https://conda.anaconda.org/rapidsai-nightly", "https://conda-cache.local.example/conda-forge"],
+)
+@pytest.mark.parametrize("form", ["--channel", "-c", "--channel="])
+def test_an_escrowed_build_refuses_a_remote_channel_the_escrow_does_not_mirror(
+    candidate_wrapper, tmp_path, channel, form
+):
+    wrapper, environment = candidate_wrapper
+    _, environment = _escrow(tmp_path, environment)
+    channel_arguments = [f"--channel={channel}"] if form == "--channel=" else [form, channel]
+
+    result = _run(wrapper, environment, ["build", "--channel", "conda-forge", *channel_arguments])
+
+    if result.returncode == 0:
+        pytest.fail("the wrapper must refuse this build")
+    if not (channel in result.stderr and "escrow" in result.stderr):
+        pytest.fail('expected: channel in result.stderr and "escrow" in result.stderr')
+    if result.stdout:
+        pytest.fail("the original rattler-build must not run")
+
+
+@pytest.mark.parametrize("override", [["--config-file", "/elsewhere.toml"], ["--config-file=/x.toml"], ["--no-config"]])
+def test_an_escrowed_build_refuses_a_configuration_of_its_own(candidate_wrapper, tmp_path, override):
+    wrapper, environment = candidate_wrapper
+    _, environment = _escrow(tmp_path, environment)
+
+    result = _run(wrapper, environment, ["build", "--channel", "conda-forge", *override])
+
+    if not (result.returncode != 0 and "escrow" in result.stderr):
+        pytest.fail('expected: result.returncode != 0 and "escrow" in result.stderr')
+    if result.stdout:
+        pytest.fail('expected: result.stdout == ""')
+
+
+def test_an_escrowed_build_without_its_mirror_configuration_is_refused(candidate_wrapper, tmp_path):
+    wrapper, environment = candidate_wrapper
+    config, environment = _escrow(tmp_path, environment)
+    config.unlink()
+
+    result = _run(wrapper, environment, ["build", "--channel", "conda-forge"])
+
+    if not (result.returncode != 0 and str(config) in result.stderr):
+        pytest.fail("expected: result.returncode != 0 and str(config) in result.stderr")
+    if result.stdout:
+        pytest.fail('expected: result.stdout == ""')
+
+
+def test_a_build_without_the_escrow_keeps_its_channels_and_configuration(candidate_wrapper):
+    wrapper, environment = candidate_wrapper
+    environment = {k: v for k, v in environment.items() if not k.startswith("PACKAGE_ESCROW_")}
+    arguments = ["build", "--channel", "conda-forge", "--channel", "nvidia"]
+
+    result = _run(wrapper, environment, arguments)
+
+    if not (result.returncode == 0):
+        pytest.fail(result.stderr)
+    if not (result.stdout.splitlines() == arguments):
+        pytest.fail("expected: result.stdout.splitlines() == arguments")

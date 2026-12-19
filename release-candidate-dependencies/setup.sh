@@ -870,6 +870,54 @@ if [[ "${arguments[0]:-}" == "build" ]]; then
     fi
   done
 fi
+if [[ "${arguments[0]:-}" == "build" && -n "${PACKAGE_ESCROW_SNAPSHOT:-}" ]]; then
+  # rattler-build reads no PIXI_HOME/config.toml, so the escrow's conda mirrors reach it only as --config-file.
+  # Without it, a build resolved straight from conda.anaconda.org and the escrow served nothing. Every remote
+  # channel must be one the escrow mirrors; a local channel (the candidate and lock channels) is read as it is.
+  escrow_config="${PACKAGE_ESCROW_RATTLER_CONFIG:-}"
+  if [[ -z "${escrow_config}" || ! -f "${escrow_config}" ]]; then
+    echo "candidate build has a package escrow but no escrow mirror configuration at '${escrow_config}'" >&2
+    exit 1
+  fi
+  read -r -a escrow_channels <<<"${PACKAGE_ESCROW_CONDA_CHANNELS:-}"
+  for ((index = 1; index < ${#arguments[@]}; index++)); do
+    argument="${arguments[${index}]}"
+    case "${argument}" in
+      --config-file|--config-file=*|--no-config)
+        echo "candidate build with a package escrow refuses ${argument%%=*}: its Conda configuration is the escrow's" >&2
+        exit 1
+        ;;
+      --channel|-c)
+        channel="${arguments[$((index + 1))]:-}"
+        index=$((index + 1))
+        ;;
+      --channel=*)
+        channel="${argument#--channel=}"
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    channel="${channel%/}"
+    case "${channel}" in
+      /*|file://*)
+        continue
+        ;;
+    esac
+    name="${channel#https://conda.anaconda.org/}"
+    escrowed=false
+    for mirrored in ${escrow_channels[@]+"${escrow_channels[@]}"}; do
+      if [[ "${name}" == "${mirrored}" ]]; then
+        escrowed=true
+      fi
+    done
+    if [[ "${escrowed}" != true ]]; then
+      echo "candidate build Conda channel '${channel}' is not in the package escrow (escrowed: ${PACKAGE_ESCROW_CONDA_CHANNELS:-none})" >&2
+      exit 1
+    fi
+  done
+  arguments+=(--config-file "${escrow_config}")
+fi
 exec "${RAPIDS_CANDIDATE_ORIGINAL_RATTLER_BUILD}" "${arguments[@]}"
 EOF
 chmod +x "${tools}/rattler-build"

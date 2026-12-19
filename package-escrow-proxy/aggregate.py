@@ -21,6 +21,9 @@ from pathlib import Path
 
 LISTED = 20
 _WHEEL_SUFFIX = re.compile(r"-cu[0-9]+$")
+# Files rattler asks for before it falls back to repodata.json, which is the only index the escrow holds; their 404s
+# happen in every conda row and are not refusals.
+_PROBE = re.compile(r"notices\.json|repodata\.json\.(zst|bz2)|repodata_shards\.msgpack\.zst|run_exports\.json(\.zst)?")
 
 
 def _fail(message: str) -> None:
@@ -64,7 +67,7 @@ def package_name(kind: str, path: str) -> str:
     if kind == "pypi-index" and len(parts) >= 4:
         return parts[3]
     filename = parts[-1]
-    if kind == "conda-package":
+    if kind == "conda-package" or filename.endswith((".conda", ".tar.bz2")):
         stem = filename.removesuffix(".conda").removesuffix(".tar.bz2")
         return stem.rsplit("-", 2)[0]
     if kind == "pypi-file":
@@ -77,7 +80,9 @@ def train_packages(train: dict) -> set[str]:
 
 
 def _row_label(row: dict) -> str:
-    matrix = " ".join(value for value in (row.get("cuda"), row.get("python"), row.get("arch"), row.get("image")) if value)
+    matrix = " ".join(
+        value for value in (row.get("cuda"), row.get("python"), row.get("arch"), row.get("image")) if value
+    )
     return f"{row.get('job', '')} {matrix}".strip()
 
 
@@ -104,7 +109,11 @@ def summarize(records: list[dict], train: dict) -> tuple[str, list[str]]:
         if family == "conda" and not served.get("conda_packages"):
             counts[3] += 1
             empty_conda.append(_row_label(row))
-        names = {package_name(str(entry.get("kind")), str(entry.get("path"))) for entry in item["refused"]}
+        names = {
+            package_name(str(entry.get("kind")), str(entry.get("path")))
+            for entry in item["refused"]
+            if not _PROBE.fullmatch(str(entry.get("path")).rsplit("/", 1)[-1])
+        }
         for name in names:
             if _WHEEL_SUFFIX.sub("", name) in built or name in built:
                 own[name] += 1

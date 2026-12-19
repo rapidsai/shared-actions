@@ -870,3 +870,34 @@ def test_summarize_action_downloads_every_row_record_and_aggregates_them():
     assert download["with"]["pattern"] == "package-escrow-report-*"
     assert '"${ACTION_PATH}/../aggregate.py"' in aggregate["run"]
     assert '--summary "${GITHUB_STEP_SUMMARY}"' in aggregate["run"]
+
+
+def test_installer_probes_for_files_the_escrow_does_not_index_are_not_refusals(tmp_path):
+    # rattler asks for notices, compressed and sharded repodata before it falls back to repodata.json; the escrow
+    # indexes only repodata.json, so these 404s happen in every conda row.
+    probes = [
+        ("unmapped", f"/conda/{SNAP}/conda-forge/notices.json"),
+        ("unmapped", f"/conda/{SNAP}/conda-forge/linux-64/repodata.json.zst"),
+        ("unmapped", f"/conda/{SNAP}/conda-forge/linux-64/repodata.json.bz2"),
+        ("unmapped", f"/conda/{SNAP}/conda-forge/noarch/repodata_shards.msgpack.zst"),
+        ("unmapped", f"/conda/{SNAP}/conda-forge/linux-64/run_exports.json"),
+        ("unmapped", f"/conda/{SNAP}/conda-forge/linux-64/run_exports.json.zst"),
+    ]
+
+    result, summary = run_aggregate(tmp_path, [record("a--conda-cpp-build", "conda", conda=5, refused=probes)])
+
+    assert result.returncode == 0, result.stderr
+    assert "::warning" not in result.stdout
+    assert "notices.json" not in summary
+
+
+def test_an_unmapped_package_path_is_still_a_refusal(tmp_path):
+    # The proxy once refused every name starting with "_" (such as _openmp_mutex) as an unmapped path.
+    refused = [("unmapped", f"/conda/{SNAP}/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda")]
+
+    result, _ = run_aggregate(tmp_path, [record("a--conda-cpp-build", "conda", conda=5, refused=refused)])
+
+    warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning")]
+    assert warnings == [
+        "::warning title=Package escrow refused 1 packages::_openmp_mutex (1 rows); see the run summary"
+    ]

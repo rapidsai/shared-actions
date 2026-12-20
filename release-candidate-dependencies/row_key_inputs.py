@@ -197,12 +197,13 @@ def row_locks(
             and _cuda_scope_matches(record["scope"].get("cuda"), cuda_version)
         ]
         environments = sorted(str(record["scope"].get("environment")) for record in selected)
-        # A repository whose recipes have tests also has a test lock: the environments those tests install
-        # (release-scripts #279). The row installs them, so the key holds it and a changed test lock rebuilds the row.
-        if environments not in (["build", "host"], ["build", "host", "test"]):
+        # A repository may also have a run lock, its outputs' runtimes at the train's Python, and a test lock, the
+        # environments its recipe tests install (release-scripts #279). The row installs them, so the key holds them
+        # and a changed one rebuilds the row.
+        if environments not in [["build", "host", *extra] for extra in ([], ["run"], ["test"], ["run", "test"])]:
             raise ValueError(
-                f"the locks receipt must hold one build and one host Conda lock, and at most one test lock, for "
-                f"{name} ({platform}, CUDA {cuda_version}); found {environments}"
+                f"the locks receipt must hold one build and one host Conda lock, and at most one run and one test "
+                f"lock, for {name} ({platform}, CUDA {cuda_version}); found {environments}"
             )
         locks["conda"] = _canonical_order(selected)
     if "wheel" in sections and python_version:

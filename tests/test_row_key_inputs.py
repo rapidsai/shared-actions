@@ -480,16 +480,49 @@ def test_a_conda_row_key_holds_its_recipe_test_lock_so_a_changed_test_environmen
     assert inputs.row_locks(changed, **_row()) != locks  # noqa: S101
 
 
+def test_a_conda_row_key_holds_its_runtime_lock_so_a_changed_runtime_rebuilds_it():
+    # release-scripts locks each output's runtime at the train's Python (release build 50551556226: cudf's host
+    # installs the train's pylibcudf, whose nvtx the escrow held only for Python 3.14).
+    receipt = locks_receipt()
+    receipt["conda"] += [
+        _conda_lock("kvikio", "linux-64", "12", "run", "e"),
+        _conda_lock("kvikio", "linux-64", "12", "test", "e"),
+    ]
+
+    locks = inputs.row_locks(receipt, **_row())
+
+    assert [record["scope"]["environment"] for record in locks["conda"]] == [  # noqa: S101
+        "build",
+        "host",
+        "run",
+        "test",
+    ]
+    changed = _replace(
+        json.loads(json.dumps(receipt)),
+        "conda",
+        lambda record: record["scope"]["environment"] == "run",
+        closure_sha256="f" * 64,
+    )
+    assert inputs.row_locks(changed, **_row()) != locks  # noqa: S101
+
+
 @pytest.mark.parametrize(
     "environments",
-    [["build"], ["build", "host", "test", "test"], ["build", "host", "run"], ["host", "test"]],
+    [
+        ["build"],
+        ["build", "host", "test", "test"],
+        ["build", "host", "run", "run"],
+        ["build", "host", "lint"],
+        ["host", "test"],
+        ["host", "run"],
+    ],
 )
 def test_a_conda_row_refuses_any_other_set_of_conda_locks(environments):
     receipt = locks_receipt(
         conda=[_conda_lock("kvikio", "linux-64", "12", environment, "c") for environment in environments]
     )
 
-    with pytest.raises(ValueError, match=r"one build and one host Conda lock, and at most one test lock"):
+    with pytest.raises(ValueError, match=r"one build and one host Conda lock, and at most one run and one test lock"):
         inputs.row_locks(receipt, **_row())
 
 

@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The escrow proxy: S3 request signing, the path allowlist, and serving a snapshot without boto3."""
 
+import fnmatch
 import importlib.util
 import json
 import os
@@ -716,6 +717,10 @@ def test_report_refuses_a_malformed_log_line(tmp_path):
 # ----- aggregate: one summary for the run instead of one per row ------------------------------------------------------
 
 AGGREGATE = ROOT / "aggregate.py"
+_AGGREGATE_SPEC = importlib.util.spec_from_file_location("escrow_aggregate", AGGREGATE)
+assert _AGGREGATE_SPEC is not None and _AGGREGATE_SPEC.loader is not None
+aggregate_module = importlib.util.module_from_spec(_AGGREGATE_SPEC)
+_AGGREGATE_SPEC.loader.exec_module(aggregate_module)
 OTHER = "b" * 64
 
 
@@ -863,13 +868,65 @@ def test_report_action_records_and_uploads_only_when_the_proxy_started():
     assert upload["with"]["if-no-files-found"] == "error"
 
 
+ROW_RECORDS = "package-escrow-report-*"
+MERGED_RECORDS = "package-escrow-reports-*"
+
+
 def test_summarize_action_downloads_every_row_record_and_aggregates_them():
     action = yaml.safe_load((ROOT / "summarize" / "action.yml").read_text())
-    download, aggregate = action["runs"]["steps"]
-    assert download["uses"] == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
-    assert download["with"]["pattern"] == "package-escrow-report-*"
+    rows, merged, aggregate, _count, _merge = action["runs"]["steps"]
+    for download in (rows, merged):
+        assert download["uses"] == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+    assert rows["with"]["pattern"] == ROW_RECORDS
+    # A re-run attempt also reads the records earlier attempts already merged.
+    assert merged["with"]["pattern"] == MERGED_RECORDS
+    assert rows["with"]["path"] == "${{ runner.temp }}/package-escrow-records/rows"
+    assert merged["with"]["path"] == "${{ runner.temp }}/package-escrow-records/merged"
     assert '"${ACTION_PATH}/../aggregate.py"' in aggregate["run"]
+    assert '--records "${RUNNER_TEMP}/package-escrow-records"' in aggregate["run"]
     assert '--summary "${GITHUB_STEP_SUMMARY}"' in aggregate["run"]
+
+
+def test_summarize_action_merges_the_row_records_into_one_artifact_per_attempt():
+    # Release run 50582001203 listed 146 package-escrow-report-* artifacts, one per build row, burying the rest.
+    action = yaml.safe_load((ROOT / "summarize" / "action.yml").read_text())
+    _rows, _merged, aggregate, count, merge = action["runs"]["steps"]
+    assert merge["uses"] == "actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    settings = merge["with"]
+    assert settings["name"] == "package-escrow-reports-${{ github.run_attempt }}"
+    assert settings["pattern"] == ROW_RECORDS
+    assert settings["delete-merged"] is True
+    assert settings["separate-directories"] is True
+    assert settings["retention-days"] == 14
+    # The merge runs even when the summary fails, but only when this attempt's rows left records: merging none fails.
+    assert merge["if"] == "${{ always() && steps.count.outputs.records != '0' }}"
+    assert count["id"] == "count" and "package-escrow-records/rows" in count["run"]
+    # The two artifact names never match each other's pattern, so a merged artifact is never merged again.
+
+    assert not fnmatch.fnmatchcase("package-escrow-reports-2", ROW_RECORDS)
+    assert not fnmatch.fnmatchcase("package-escrow-report-2-0f1e", MERGED_RECORDS)
+    assert action["runs"]["steps"].index(aggregate) < action["runs"]["steps"].index(merge)
+
+
+def test_a_rerun_reads_an_earlier_attempts_merged_records_with_its_own(tmp_path):
+    directory = tmp_path / "records"
+    earlier = directory / "merged/package-escrow-reports-1"
+    for index, item in enumerate(
+        [record("a--conda-cpp-build", "conda", conda=0, attempt=1), record("b--conda-cpp-build", "conda", conda=3)]
+    ):
+        (earlier / f"package-escrow-report-1-{index}").mkdir(parents=True)
+        (earlier / f"package-escrow-report-1-{index}" / "report.json").write_text(json.dumps(item))
+    (directory / "rows/package-escrow-report-2-0").mkdir(parents=True)
+    (directory / "rows/package-escrow-report-2-0/report.json").write_text(
+        json.dumps(record("a--conda-cpp-build", "conda", conda=5, attempt=2))
+    )
+
+    rows = aggregate_module.latest(aggregate_module.read_records(directory))
+
+    assert sorted((row["row"]["job"], row["attempt"], row["served"]["conda_packages"]) for row in rows) == [
+        ("a--conda-cpp-build", 2, 5),
+        ("b--conda-cpp-build", 1, 3),
+    ]
 
 
 def test_installer_probes_for_files_the_escrow_does_not_index_are_not_refusals(tmp_path):

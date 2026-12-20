@@ -1,8 +1,11 @@
 name: Summarize what a release run took from the package escrow
 description: >-
-  Download every package-escrow-report-* artifact the run's build rows uploaded (package-escrow-proxy/report) and
-  write one summary for the run: a table per artifact family, the train's own packages a row asked for, and at most
-  three warnings. Fails on a record for another snapshot than the train's.
+  Download every package-escrow-report-* artifact the run's build rows uploaded (package-escrow-proxy/report), and
+  the package-escrow-reports-<attempt> artifacts earlier attempts merged them into, and write one summary for the
+  run: a table per artifact family, the train's own packages a row asked for, and at most three warnings. Then merge
+  this attempt's row records into one package-escrow-reports-<attempt> artifact and delete the per-row ones, so a
+  run's artifact list is not buried under one record per build row. Fails on a record for another snapshot than the
+  train's.
 
 inputs:
   train:
@@ -16,12 +19,39 @@ runs:
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: package-escrow-report-*
-        path: ${{ runner.temp }}/package-escrow-records
+        path: ${{ runner.temp }}/package-escrow-records/rows
+    - name: Download the escrow records earlier attempts merged
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: package-escrow-reports-*
+        path: ${{ runner.temp }}/package-escrow-records/merged
     - name: Write the run's escrow summary
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         TRAIN: ${{ inputs.train }}
       run: |
+        # A re-run row's latest attempt counts, whether its record is this attempt's or an earlier merged one.
         python3 "${ACTION_PATH}/../aggregate.py" --records "${RUNNER_TEMP}/package-escrow-records" \
           --train "${TRAIN}" --summary "${GITHUB_STEP_SUMMARY}"
+    - name: Count this attempt's row records
+      id: count
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        records=0
+        if [[ -d "${RUNNER_TEMP}/package-escrow-records/rows" ]]; then
+          records="$(find "${RUNNER_TEMP}/package-escrow-records/rows" -type f -name '*.json' | wc -l | tr -d ' ')"
+        fi
+        echo "records=${records}" >> "${GITHUB_OUTPUT}"
+    # Merging no artifact fails, so a run whose rows left no record this attempt merges nothing.
+    - name: Merge the row records into one artifact
+      if: ${{ always() && steps.count.outputs.records != '0' }}
+      uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: package-escrow-reports-${{ github.run_attempt }}
+        pattern: package-escrow-report-*
+        separate-directories: true
+        delete-merged: true
+        retention-days: 14

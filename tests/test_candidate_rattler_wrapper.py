@@ -273,3 +273,81 @@ def test_a_build_without_the_escrow_keeps_its_channels_and_configuration(candida
         pytest.fail(result.stderr)
     if not (result.stdout.splitlines() == arguments):
         pytest.fail("expected: result.stdout.splitlines() == arguments")
+
+
+def _recording_original(tmp_path, environment, exit_code=0):
+    """A rattler-build that records the package cache it was given and whether that cache existed."""
+    record = tmp_path / "caches.txt"
+    original = tmp_path / "recording-rattler-build"
+    original.write_text(
+        "#!/usr/bin/env bash\n"
+        'exists=; [[ -d "${RATTLER_CACHE_DIR:-}" ]] && exists=yes\n'
+        f'printf "%s %s\\n" "${{RATTLER_CACHE_DIR:-unset}}" "$exists" >>{shlex.quote(str(record))}\n'
+        f"exit {exit_code}\n"
+    )
+    original.chmod(0o755)
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    return (
+        record,
+        runner_temp,
+        {
+            **environment,
+            "RAPIDS_CANDIDATE_ORIGINAL_RATTLER_BUILD": str(original),
+            "RUNNER_TEMP": str(runner_temp),
+            "RATTLER_CACHE_DIR": "/github/home/.cache/rattler/cache",
+        },
+    )
+
+
+def _logger_recipe(tmp_path):
+    recipe = tmp_path / "logger" / "recipe.yaml"
+    recipe.parent.mkdir()
+    recipe.write_text(yaml.safe_dump({"package": {"name": "rapids-logger", "version": "0.3.0"}}))
+    return recipe
+
+
+def test_each_build_unpacks_packages_into_its_own_cache(candidate_wrapper, tmp_path):
+    # Release build 50572071570: cudf's noarch script runs three rattler-build builds at once; they unpacked the same
+    # packages into one shared cache and failed with "failed to remove existing cache directory ... Directory not
+    # empty (os error 39)".
+    wrapper, environment = candidate_wrapper
+    record, runner_temp, environment = _recording_original(tmp_path, environment)
+    recipe = _logger_recipe(tmp_path)
+
+    for _ in range(2):
+        result = _run(wrapper, environment, ["build", "--recipe", str(recipe)])
+        if result.returncode != 0:
+            pytest.fail(f"candidate wrapper failed: {result.stderr}")
+
+    caches = [line.rsplit(" ", 1) for line in record.read_text().splitlines()]
+    paths = [path for path, _exists in caches]
+    if len(set(paths)) != 2 or any(exists != "yes" for _path, exists in caches):
+        pytest.fail(f"each build needs its own existing package cache: {caches}")
+    if any(Path(path).parent != runner_temp for path in paths):
+        pytest.fail(f"a build's package cache belongs in the runner's temporary directory: {paths}")
+    if any(Path(path).exists() for path in paths):
+        pytest.fail("a build's package cache must be removed when the build ends")
+
+
+def test_a_failed_build_keeps_its_exit_status_and_removes_its_cache(candidate_wrapper, tmp_path):
+    wrapper, environment = candidate_wrapper
+    record, _runner_temp, environment = _recording_original(tmp_path, environment, exit_code=3)
+
+    result = _run(wrapper, environment, ["build", "--recipe", str(_logger_recipe(tmp_path))])
+
+    if result.returncode != 3:
+        pytest.fail(f"the wrapper must report rattler-build's own exit status, got {result.returncode}")
+    (path, _exists) = record.read_text().strip().rsplit(" ", 1)
+    if Path(path).exists():
+        pytest.fail("a failed build's package cache must be removed too")
+
+
+def test_a_command_other_than_build_keeps_the_shared_cache(candidate_wrapper, tmp_path):
+    wrapper, environment = candidate_wrapper
+    record, _runner_temp, environment = _recording_original(tmp_path, environment)
+
+    result = _run(wrapper, environment, ["--version"])
+
+    if result.returncode != 0 or record.read_text().split()[0] != "/github/home/.cache/rattler/cache":
+        pytest.fail(f"a non-build command must keep the job's cache: {record.read_text()!r} {result.stderr}")

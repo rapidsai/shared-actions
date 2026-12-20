@@ -918,6 +918,16 @@ if [[ "${arguments[0]:-}" == "build" && -n "${PACKAGE_ESCROW_SNAPSHOT:-}" ]]; th
   done
   arguments+=(--config-file "${escrow_config}")
 fi
+if [[ "${arguments[0]:-}" == "build" ]]; then
+  # Builds run at once in one job (cudf's noarch script runs three) unpacked the same packages into one shared
+  # rattler cache and failed: "failed to remove existing cache directory ... Directory not empty (os error 39)"
+  # (release build 50572071570). Each build unpacks into its own cache, removed when the build ends.
+  package_cache="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rattler-cache.XXXXXX")"
+  trap 'rm -rf "${package_cache}"' EXIT
+  status=0
+  RATTLER_CACHE_DIR="${package_cache}" "${RAPIDS_CANDIDATE_ORIGINAL_RATTLER_BUILD}" "${arguments[@]}" || status=$?
+  exit "${status}"
+fi
 exec "${RAPIDS_CANDIDATE_ORIGINAL_RATTLER_BUILD}" "${arguments[@]}"
 EOF
 chmod +x "${tools}/rattler-build"

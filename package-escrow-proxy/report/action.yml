@@ -4,7 +4,32 @@ description: >-
   package-escrow-report-* artifact, which the run's verify job aggregates into one summary
   (package-escrow-proxy/summarize). Adds no annotation or step summary of its own. Does nothing in a job that never
   started the proxy (package-escrow-proxy or release-candidate-dependencies with the escrow inputs), so it can run
-  unconditionally, typically with if: always(). Fails when the proxy started but left no request log.
+  unconditionally, typically with if: always(). Fails when the proxy started but left no request log, and when the
+  caller does not name its row: the aggregate refuses two records of one attempt for the same row.
+
+inputs:
+  job:
+    description: The row's job in the release file (candidate-job, project--job-name).
+    required: true
+  family:
+    description: The row's artifact family (conda, wheel, maven, image, ...).
+    required: true
+  cuda:
+    description: The row's CUDA version, when its matrix has one.
+    required: false
+    default: ""
+  python:
+    description: The row's Python version, when its matrix has one.
+    required: false
+    default: ""
+  arch:
+    description: The row's architecture, when its matrix has one.
+    required: false
+    default: ""
+  image:
+    description: Anything else that tells this row from the job's other rows (an image variant, an OS).
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -15,6 +40,12 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        RELEASE_CANDIDATE_JOB: ${{ inputs.job }}
+        RELEASE_CANDIDATE_ARTIFACT_FAMILY: ${{ inputs.family }}
+        RELEASE_CANDIDATE_MATRIX_CUDA_VERSION: ${{ inputs.cuda }}
+        RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION: ${{ inputs.python }}
+        RELEASE_CANDIDATE_MATRIX_ARCH: ${{ inputs.arch }}
+        RELEASE_CANDIDATE_IMAGE_ROW: ${{ inputs.image }}
       run: |
         python3 "${ACTION_PATH}/../report.py" --log "${PACKAGE_ESCROW_REQUEST_LOG}" \
           --snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --record "${RUNNER_TEMP}/package-escrow/report/report.json"

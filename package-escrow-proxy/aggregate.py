@@ -54,6 +54,19 @@ def read_records(directory: Path) -> list[dict]:
 
 
 def latest(records: list[dict]) -> list[dict]:
+    """Each row's record from its latest attempt. Two different records for one row in one attempt are refused.
+
+    A rerun row reports again in a later attempt, and a record may be downloaded twice (on its own and inside a merged
+    artifact), but two jobs of one attempt reporting the same row means rows did not name themselves, and keeping one
+    of them would hide the rest.
+    """
+    seen: dict[tuple[str, int], set[str]] = {}
+    for item in records:
+        key = (json.dumps(item["row"], sort_keys=True), item["attempt"])
+        seen.setdefault(key, set()).add(json.dumps(item, sort_keys=True))
+    for (row, attempt), bodies in sorted(seen.items()):
+        if len(bodies) > 1:
+            _fail(f"{len(bodies)} records of attempt {attempt} report the same row {row}; each job must name its row")
     rows: dict[str, dict] = {}
     for item in records:
         key = json.dumps(item["row"], sort_keys=True)

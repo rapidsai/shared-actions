@@ -51,12 +51,17 @@ def record(requests: list[dict[str, object]], snapshot: str, environment: dict[s
         {(str(entry["kind"]), str(entry["path"])) for entry in requests if entry["status"] == 404},
         key=lambda item: (item[1], item[0]),
     )
+    # The caller names its row (report/action.yml inputs). A reusable workflow's GITHUB_JOB names the job in that file,
+    # the same for every row that calls it, so it is never a fallback: rows reported under it merge in the aggregate.
+    for variable in ("RELEASE_CANDIDATE_JOB", "RELEASE_CANDIDATE_ARTIFACT_FAMILY"):
+        if not environment.get(variable):
+            raise SystemExit(f"::error title=Package escrow::{variable} is not set; the report cannot name its row")
     return {
         "schema_version": 1,
         "snapshot": snapshot,
         "attempt": int(environment.get("GITHUB_RUN_ATTEMPT") or 1),
         "row": {
-            "job": environment.get("RELEASE_CANDIDATE_JOB") or environment.get("GITHUB_JOB", ""),
+            "job": environment["RELEASE_CANDIDATE_JOB"],
             "family": environment.get("RELEASE_CANDIDATE_ARTIFACT_FAMILY", ""),
             "cuda": environment.get("RELEASE_CANDIDATE_MATRIX_CUDA_VERSION", ""),
             "python": environment.get("RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION", ""),

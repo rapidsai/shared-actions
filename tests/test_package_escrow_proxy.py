@@ -696,10 +696,13 @@ def test_a_row_records_what_the_escrow_served_and_refused_without_annotating_the
     }
 
 
-def test_a_row_without_the_candidate_job_name_records_its_github_job(tmp_path):
-    result, record = run_report(tmp_path, [], env={"RELEASE_CANDIDATE_JOB": ""})
-    assert result.returncode == 0, result.stderr
-    assert record["row"]["job"] == "build"
+@pytest.mark.parametrize("variable", ["RELEASE_CANDIDATE_JOB", "RELEASE_CANDIDATE_ARTIFACT_FAMILY"])
+def test_a_row_that_does_not_say_which_row_it_is_writes_no_record(tmp_path, variable):
+    # Release run 50582001203: no workflow set the row, so all 208 records were "build" with an empty matrix, and the
+    # aggregate kept one of them. A reusable workflow's GITHUB_JOB names its job in that file, never the release row.
+    result, record = run_report(tmp_path, [], env={variable: ""})
+    assert result.returncode != 0
+    assert variable in result.stdout + result.stderr and record is None
 
 
 def test_report_fails_when_the_proxy_left_no_log(tmp_path):
@@ -826,6 +829,26 @@ def test_a_rerun_row_counts_once_with_its_latest_attempt(tmp_path):
     assert "::warning" not in result.stdout
 
 
+def test_two_rows_of_one_attempt_that_report_the_same_row_fail_the_aggregate(tmp_path):
+    records = [record("build", "", conda=3, cuda="", arch=""), record("build", "", conda=9, cuda="", arch="")]
+
+    result, summary = run_aggregate(tmp_path, records)
+
+    assert result.returncode != 0
+    assert "2 records of attempt 1 report the same row" in result.stdout + result.stderr
+    assert summary == "", "a summary that merged distinct rows would undercount them"
+
+
+def test_a_record_downloaded_twice_counts_once(tmp_path):
+    # A row's record can arrive both on its own and inside an attempt's merged artifact if a merge did not delete it.
+    item = record("a--conda-cpp-build", "conda", conda=5)
+
+    result, summary = run_aggregate(tmp_path, [item, dict(item)])
+
+    assert result.returncode == 0, result.stderr
+    assert "| conda | 1 | 5 | 0 | 0 |" in summary
+
+
 def test_a_record_from_another_snapshot_fails_the_aggregate(tmp_path):
     result, summary = run_aggregate(
         tmp_path, [record("a", "conda", conda=1), record("b", "conda", conda=1, snapshot=OTHER)]
@@ -862,6 +885,18 @@ def test_report_action_records_and_uploads_only_when_the_proxy_started():
     assert all(step.get("if", "").startswith("env.PACKAGE_ESCROW_REQUEST_LOG != ''") for step in steps)
     record, upload = steps
     assert '--record "${RUNNER_TEMP}/package-escrow/report/report.json"' in record["run"]
+    inputs = action["inputs"]
+    assert inputs["job"]["required"] is True and inputs["family"]["required"] is True
+    assert {name for name, spec in inputs.items() if not spec.get("required")} == {"cuda", "python", "arch", "image"}
+    for name, variable in {
+        "job": "RELEASE_CANDIDATE_JOB",
+        "family": "RELEASE_CANDIDATE_ARTIFACT_FAMILY",
+        "cuda": "RELEASE_CANDIDATE_MATRIX_CUDA_VERSION",
+        "python": "RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION",
+        "arch": "RELEASE_CANDIDATE_MATRIX_ARCH",
+        "image": "RELEASE_CANDIDATE_IMAGE_ROW",
+    }.items():
+        assert record["env"][variable] == f"${{{{ inputs.{name} }}}}"
     assert "GITHUB_STEP_SUMMARY" not in record["run"]
     assert upload["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
     assert upload["with"]["name"] == "${{ steps.record.outputs.artifact }}"

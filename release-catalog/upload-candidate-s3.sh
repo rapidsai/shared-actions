@@ -312,7 +312,14 @@ fi
 # complete input record supplied by the dependency setup action above.
 image_build_inputs_path=""
 image_resolution='null'
-if [[ "${repository_name}" == "ci-imgs" ]] && jq -e 'has("candidate_image_policy")' "${train_path}" >/dev/null; then
+image_catalog_kind=""
+if [[ "${repository_name}" == "ci-imgs" ]]; then
+  # One per-arch image (with its recipe descriptor) or one multi-arch index of two images the train describes,
+  # which has no recipe of its own; anything else stops here.
+  image_catalog_kind="$(python3 "${script_directory}/../release-candidate-dependencies/image_build_inputs.py" \
+    --catalog "${entries_path}" --print-kind)"
+fi
+if [[ "${image_catalog_kind}" == image ]] && jq -e 'has("candidate_image_policy")' "${train_path}" >/dev/null; then
   image_build_inputs_path="${validation_directory}/image-build-inputs.json"
   python3 "${script_directory}/../release-candidate-dependencies/image_build_inputs.py" \
     --train "${train_path}" --catalog "${entries_path}" --output "${image_build_inputs_path}"

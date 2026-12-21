@@ -226,22 +226,51 @@ def image_build_inputs_sha256(descriptor: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def main() -> None:
-    """Write the exact image descriptor from a frozen train and execution catalog."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--train", type=Path, required=True)
-    parser.add_argument("--catalog", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    train = json.loads(args.train.read_text())
-    catalog = json.loads(args.catalog.read_text())
-    entries = catalog.get("entries")
+# The identity a release train freezes for a variant's multi-arch index (release_platform.container_expectations).
+INDEX_PLATFORM = "linux/amd64+linux/arm64"
+
+
+def catalog_kind(catalog: Any) -> str:
+    """``image`` for one per-arch CI-image entry, ``index`` for one multi-arch index entry; anything else raises.
+
+    An index is two images the train already describes, so it has no recipe of its own and no descriptor.
+    """
+    entries = catalog.get("entries") if isinstance(catalog, Mapping) else None
     if (
         not isinstance(entries, list)
         or len(entries) != 1
+        or not isinstance(entries[0], Mapping)
         or entries[0].get("release_catalog_key") != "container:ci-images"
+        or not isinstance(entries[0].get("package"), Mapping)
     ):
         raise ValueError("image descriptor requires exactly one CI-image catalog entry")
+    platform = entries[0]["package"].get("platform")
+    if platform == INDEX_PLATFORM:
+        return "index"
+    if platform in ("linux/amd64", "linux/arm64"):
+        return "image"
+    raise ValueError(f"CI-image catalog entry has unsupported platform {platform!r}")
+
+
+def main() -> None:
+    """Write the exact image descriptor from a frozen train and execution catalog, or print the catalog's kind."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--train", type=Path)
+    parser.add_argument("--catalog", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--print-kind", action="store_true", help="print image or index for the catalog's one entry")
+    args = parser.parse_args()
+    catalog = json.loads(args.catalog.read_text())
+    kind = catalog_kind(catalog)
+    if args.print_kind:
+        print(kind)
+        return
+    if args.train is None or args.output is None:
+        parser.error("--train and --output are required to write a descriptor")
+    if kind != "image":
+        raise ValueError("a multi-arch index has no image descriptor")
+    train = json.loads(args.train.read_text())
+    entries = catalog["entries"]
     descriptor = expected_image_build_inputs(train, entries[0]["package"])
     if descriptor is None:
         raise ValueError("image descriptor requires an explicit frozen image policy")

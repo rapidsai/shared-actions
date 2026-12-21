@@ -79,3 +79,61 @@ def test_an_inconsistent_development_descriptor_fails(change):
     change(descriptor)
     with pytest.raises(ValueError):
         MODULE.validate_image_build_inputs(descriptor)
+
+
+def _catalog(platform, **entry):
+    package = {
+        "ecosystem": "container",
+        "name": "docker.io/rapidsai/ci-conda",
+        "version": "26.12",
+        "build": "26.12-cuda12.9.2-rockylinux8-py3.12",
+        "platform": platform,
+    }
+    return {"entries": [{"release_catalog_key": "container:ci-images", "package": package, **entry}]}
+
+
+@pytest.mark.parametrize(
+    ("platform", "kind"), [("linux/amd64", "image"), ("linux/arm64", "image"), ("linux/amd64+linux/arm64", "index")]
+)
+def test_the_upload_tells_a_ci_image_from_its_multi_arch_index(platform, kind):
+    assert MODULE.catalog_kind(_catalog(platform)) == kind  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    "catalog",
+    [
+        _catalog("linux/s390x"),
+        {"entries": []},
+        {"entries": [*_catalog("linux/amd64")["entries"], *_catalog("linux/amd64+linux/arm64")["entries"]]},
+        {
+            "entries": [
+                {**_catalog("linux/amd64+linux/arm64")["entries"][0], "release_catalog_key": "container:rapids-docker"}
+            ]
+        },
+        {"entries": [{"release_catalog_key": "container:ci-images"}]},
+    ],
+)
+def test_any_other_ci_image_catalog_is_refused(catalog):
+    with pytest.raises(ValueError, match="CI-image catalog entry"):
+        MODULE.catalog_kind(catalog)
+
+
+def test_an_index_never_gets_an_image_descriptor(tmp_path, monkeypatch):
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps(_catalog("linux/amd64+linux/arm64")))
+    output = tmp_path / "descriptor.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["image_build_inputs.py", "--train", str(catalog), "--catalog", str(catalog), "--output", str(output)],
+    )
+    with pytest.raises(ValueError, match="no image descriptor"):
+        MODULE.main()
+    assert not output.exists()  # noqa: S101
+
+
+def test_the_upload_asks_for_the_kind_before_any_descriptor():
+    upload = (ROOT / "release-catalog/upload-candidate-s3.sh").read_text()
+    kind = upload.index("--print-kind")
+    descriptor = upload.index('--train "${train_path}" --catalog "${entries_path}" --output')
+    assert kind < descriptor  # noqa: S101
+    assert 'if [[ "${image_catalog_kind}" == image ]]' in upload  # noqa: S101

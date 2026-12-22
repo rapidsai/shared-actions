@@ -92,13 +92,16 @@ def select_upstream(
                 }
             )
 
-    # The same package may come from several producing jobs; prefer the one built for this row's Python.
+    # The same package may come from several producing rows: each ucxx conda-python row builds its own noarch
+    # distributed-ucxx, same name and different bytes. Prefer the copy built for this row's Python, then its
+    # architecture, then its CUDA major, then the lowest artifact key, so the choice never depends on the order the
+    # catalogs were read in; the reuse plan and the in-row check read them in different orders.
     chosen = _stable_sort(
         chosen,
         lambda item: [
             item["package"].get("name"),
             item["package"].get("version"),
-            0 if (item["source"] or {}).get("matrix", {}).get("python_version") == python_version else 1,
+            *_producer_preference(item, arch=arch, cuda_major=cuda_major, python_version=python_version),
         ],
     )
     chosen = _first_of_each_group(
@@ -202,6 +205,16 @@ def _jq_order(value: Any) -> tuple:
     if isinstance(value, list):
         return (5, tuple(_jq_order(item) for item in value))
     return (6, tuple(sorted((key, _jq_order(item)) for key, item in value.items())))
+
+
+def _producer_preference(item: dict[str, Any], *, arch: str, cuda_major: str, python_version: str) -> list[Any]:
+    matrix = (item["source"] or {}).get("matrix") or {}
+    return [
+        0 if matrix.get("python_version") == python_version else 1,
+        0 if matrix.get("arch") == arch else 1,
+        0 if str(matrix.get("cuda_version", "")).split(".", 1)[0] == cuda_major else 1,
+        str(item.get("artifact_key") or ""),
+    ]
 
 
 def _stable_sort(items: list, key) -> list:

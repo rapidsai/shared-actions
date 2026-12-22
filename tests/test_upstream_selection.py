@@ -447,3 +447,68 @@ def test_the_trim_does_not_change_what_each_selected_item_records():
     )
     assert chosen  # noqa: S101
     assert all("requires" not in item for item in chosen)  # noqa: S101
+
+
+def _noarch_copy(arch, cuda_version, digest):
+    """One ucxx conda-python row's records: its own ucxx, and its copy of the noarch distributed-ucxx."""
+    return {
+        "source": {
+            "repository": "rapidsai/ucxx",
+            "sha": "a" * 40,
+            "matrix": {"arch": arch, "cuda_version": cuda_version, "python_version": "3.12"},
+        },
+        "artifact_key": f"artifacts/ucxx/{digest * 64}",
+        "build_input_digest": digest * 64,
+        "entries": [
+            entry(
+                "conda:ucxx",
+                "noarch/distributed-ucxx-0.53-1_h1.conda",
+                "distributed-ucxx",
+                "0.53",
+                build="1_h1",
+                platform="noarch",
+            )
+        ],
+    }
+
+
+# Run 50939525338 planned 56 rebuilds that all reused at runtime: every ucxx conda-python row builds its own
+# distributed-ucxx noarch package, same name and different bytes, and the first copy in read order was kept, so
+# planning and the in-row check, which read the catalogs in different orders, keyed raft on different copies.
+NOARCH_COPIES = [
+    _noarch_copy("arm64", "12.9.2", "a"),
+    _noarch_copy("amd64", "13.4.3", "b"),
+    _noarch_copy("amd64", "12.9.2", "c"),
+    _noarch_copy("arm64", "13.4.3", "d"),
+]
+NOARCH_TRAIN = {
+    "release_units": [
+        {"id": "conda:ucxx", "repository": "ucxx", "artifact_family": "conda", "dependencies": []},
+        {"id": "conda:raft", "repository": "raft", "artifact_family": "conda", "dependencies": ["conda:ucxx"]},
+    ]
+}
+
+
+def _select_noarch(records, arch="amd64", cuda_major="12"):
+    return selection.select_upstream(
+        NOARCH_TRAIN,
+        records,
+        target_unit="conda:raft",
+        family="conda",
+        arch=arch,
+        cuda_major=cuda_major,
+        python_version="3.12",
+    )
+
+
+@pytest.mark.parametrize("order", [NOARCH_COPIES, NOARCH_COPIES[::-1], NOARCH_COPIES[1:] + NOARCH_COPIES[:1]])
+def test_a_package_several_rows_build_is_chosen_whatever_order_the_catalogs_are_read(order):
+    assert _select_noarch(order) == _select_noarch(NOARCH_COPIES)  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    ("arch", "cuda_major", "digest"), [("amd64", "12", "c"), ("arm64", "12", "a"), ("amd64", "13", "b")]
+)
+def test_the_copy_built_for_the_rows_own_architecture_and_cuda_is_chosen(arch, cuda_major, digest):
+    [chosen] = _select_noarch(NOARCH_COPIES, arch=arch, cuda_major=cuda_major)
+    assert chosen["artifact_key"] == f"artifacts/ucxx/{digest * 64}"  # noqa: S101

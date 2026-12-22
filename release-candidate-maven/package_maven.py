@@ -17,6 +17,10 @@ repository. Projects' own CI scripts leave their Maven output in different place
 
 Every file must carry the train's frozen version: a build that produced another version (a ``-SNAPSHOT``) fails here
 rather than in the catalog. The archive lists members explicitly, sorted, with fixed owners and times.
+
+Maven Central refuses a deployment in which a published file has no ``.md5`` or ``.sha1`` beside it, and nothing after
+the build may add files to the approved bytes except the signing job's ``.asc``. So the archive carries both for every
+published file, computed here from the bytes it packs; checksum files the build left are dropped, never trusted.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from __future__ import annotations
 import argparse
 import glob
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -43,6 +48,10 @@ _CUDA = re.compile(r"^(?P<major>[0-9]+)(\.[0-9]+)*$")
 _LOCAL_REPOSITORY_BOOKKEEPING = frozenset(
     {"_remote.repositories", "maven-metadata-local.xml", "resolver-status.properties"}
 )
+# Maven Central requires these two beside every published file; a signature needs none.
+_CHECKSUMS = ("md5", "sha1")
+_CHECKSUM_SUFFIXES = (".md5", ".sha1", ".sha256", ".sha512")
+_SIGNATURE_SUFFIX = ".asc"
 _POM_NAMESPACE = re.compile(r"^\{[^}]*\}")
 
 
@@ -154,7 +163,7 @@ def _from_local_repository(spec: dict, version: str, repository: Path | None) ->
         if packaging != "pom" and not (version_directory / f"{stem}.jar").is_file():
             raise PackageError(f"{group}:{artifact} is packaged as {packaging} but has no {stem}.jar")
         for path in sorted(version_directory.iterdir()):
-            if path.name in _LOCAL_REPOSITORY_BOOKKEEPING or path.name.endswith(".lastUpdated"):
+            if path.name in _LOCAL_REPOSITORY_BOOKKEEPING or path.name.endswith((".lastUpdated", *_CHECKSUM_SUFFIXES)):
                 continue
             if not path.is_file() or path.is_symlink():
                 raise PackageError(f"{group}:{artifact} holds {path.name}, which is not a regular file")
@@ -166,9 +175,23 @@ def _from_local_repository(spec: dict, version: str, repository: Path | None) ->
     return f"{group}:{identity}", files
 
 
-def _write_archive(archive: Path, files: dict[str, Path]) -> None:
+def _with_checksums(files: dict[str, Path]) -> dict[str, bytes]:
+    """Every file's bytes, plus a ``.md5`` and ``.sha1`` (the bare hex digest) for each that is not a signature."""
+    contents: dict[str, bytes] = {}
+    for name, path in files.items():
+        data = path.read_bytes()
+        contents[name] = data
+        if not name.endswith(_SIGNATURE_SUFFIX):
+            for algorithm in _CHECKSUMS:
+                # Transfer checksums Central's layout asks for, not a security control.
+                digest = hashlib.new(algorithm, data, usedforsecurity=False).hexdigest()
+                contents[f"{name}.{algorithm}"] = digest.encode()
+    return contents
+
+
+def _write_archive(archive: Path, contents: dict[str, bytes]) -> None:
     directories = sorted(
-        {str(Path(name).parents[index]) for name in files for index in range(len(Path(name).parts) - 1)}
+        {str(Path(name).parents[index]) for name in contents for index in range(len(Path(name).parts) - 1)}
     )
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as bundle:
@@ -176,8 +199,8 @@ def _write_archive(archive: Path, files: dict[str, Path]) -> None:
             member = tarfile.TarInfo(name)
             member.type, member.mode, member.mtime = tarfile.DIRTYPE, 0o755, 0
             bundle.addfile(member)
-        for name in sorted(files):
-            data = files[name].read_bytes()
+        for name in sorted(contents):
+            data = contents[name]
             member = tarfile.TarInfo(name)
             member.size, member.mode, member.mtime = len(data), 0o644, 0
             bundle.addfile(member, io.BytesIO(data))
@@ -219,7 +242,7 @@ def package(
     output_directory.mkdir(parents=True, exist_ok=True)
     archive = output_directory / f"{artifact_name}.tar.gz"
     identity_file = output_directory / f"{artifact_name}.identity.json"
-    _write_archive(archive, files)
+    _write_archive(archive, _with_checksums(files))
     identity = {
         "ecosystem": "maven",
         "name": name,

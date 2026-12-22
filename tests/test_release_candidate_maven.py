@@ -9,6 +9,7 @@ name that no release row can publish.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -55,6 +56,25 @@ def members(archive: Path) -> list[str]:
         return [member.name for member in bundle.getmembers() if member.isfile()]
 
 
+def contents(archive: Path) -> dict[str, bytes]:
+    with tarfile.open(archive) as bundle:
+        return {member.name: bundle.extractfile(member).read() for member in bundle.getmembers() if member.isfile()}
+
+
+def with_checksums(*published: str) -> list[str]:
+    """The members an archive of these published files holds: each one with its .md5 and .sha1, in archive order."""
+    return sorted(f"{name}{suffix}" for name in published for suffix in ("", ".md5", ".sha1"))
+
+
+def assert_checksums_match(archive: Path) -> None:
+    files = contents(archive)
+    published = [name for name in files if not name.endswith((".md5", ".sha1"))]
+    assert published
+    for name in published:
+        assert files[f"{name}.md5"].decode() == hashlib.md5(files[name], usedforsecurity=False).hexdigest()
+        assert files[f"{name}.sha1"].decode() == hashlib.sha1(files[name], usedforsecurity=False).hexdigest()
+
+
 CUVS_JAVA = {
     "unit": "maven:cuvs-java",
     "source": "directory",
@@ -88,11 +108,9 @@ def test_cuvs_java_target_becomes_a_repository_archive_with_its_identity(tmp_pat
         ],
     }
     stem = "com/nvidia/cuvs/cuvs-java/26.12.0/cuvs-java-26.12.0"
-    assert members(tmp_path / "out/cuvs-java-amd64-cuda12.tar.gz") == [
-        f"{stem}-x86_64-cuda12.jar",
-        f"{stem}.jar",
-        f"{stem}.pom",
-    ]
+    archive = tmp_path / "out/cuvs-java-amd64-cuda12.tar.gz"
+    assert members(archive) == with_checksums(f"{stem}-x86_64-cuda12.jar", f"{stem}.jar", f"{stem}.pom")
+    assert_checksums_match(archive)
     identity = json.loads((tmp_path / "out/cuvs-java-amd64-cuda12.identity.json").read_text())
     # amd64, never RAPIDS_CONDA_ARCH's linux64: dependency setup selects by <amd64|arm64>-cuda<major>.
     assert identity == {
@@ -155,13 +173,14 @@ def test_a_cudf_classifier_row_carries_its_classifier_jar_as_the_primary_one(tmp
     run(CUDF_JAVA, tmp_path, name="cudf-java-arm64-cuda13", arch="arm64", cuda="13.4.3")
     stem = "ai/rapids/cudf/26.12.0/cudf-26.12.0"
     archive = tmp_path / "out/cudf-java-arm64-cuda13.tar.gz"
-    assert members(archive) == [
+    assert members(archive) == with_checksums(
         f"{stem}-cuda13-arm64.jar",
         f"{stem}-javadoc.jar",
         f"{stem}-sources.jar",
         f"{stem}.jar",
         f"{stem}.pom",
-    ]
+    )
+    assert_checksums_match(archive)
     with tarfile.open(archive) as bundle:
         primary = bundle.extractfile(f"{stem}.jar").read()
     assert primary == b"cudf-26.12.0-cuda13-arm64.jar"
@@ -212,9 +231,32 @@ def test_cuvs_lucene_modules_become_one_archive_named_by_the_relocation_pom(tmp_
         "cuvs-lucene-10.6",
         "cuvs-lucene-parent",
     }
+    assert_checksums_match(tmp_path / "out/cuvs-lucene-amd64-cuda12.tar.gz")
     assert not any("_remote.repositories" in name or "cuvs-java" in name for name in names)
     identity = json.loads((tmp_path / "out/cuvs-lucene-amd64-cuda12.identity.json").read_text())
     assert identity["name"] == "com.nvidia.cuvs.lucene:cuvs-lucene"
+
+
+def test_checksums_the_build_left_are_replaced_and_a_signature_gets_none(tmp_path):
+    repository = lucene_repository(tmp_path)
+    module = repository / "com/nvidia/cuvs/lucene/cuvs-lucene-10.6/26.12.0"
+    for suffix in ("md5", "sha1", "sha256", "sha512"):
+        (module / f"cuvs-lucene-10.6-26.12.0.jar.{suffix}").write_text("stale")
+    (module / "cuvs-lucene-10.6-26.12.0.jar.asc").write_text("signature")
+    run(CUVS_LUCENE, tmp_path, name="cuvs-lucene-amd64-cuda12", repository=repository)
+    files = contents(tmp_path / "out/cuvs-lucene-amd64-cuda12.tar.gz")
+    stem = "com/nvidia/cuvs/lucene/cuvs-lucene-10.6/26.12.0/cuvs-lucene-10.6-26.12.0"
+    assert b"stale" not in files.values()
+    assert sorted(name for name in files if name.startswith(f"{stem}.")) == [
+        f"{stem}.jar",
+        f"{stem}.jar.asc",  # kept, so the signing job refuses a bundle the build signed
+        f"{stem}.jar.md5",
+        f"{stem}.jar.sha1",
+        f"{stem}.pom",
+        f"{stem}.pom.md5",
+        f"{stem}.pom.sha1",
+    ]
+    assert files[f"{stem}.jar.sha1"].decode() == hashlib.sha1(b"cuvs-lucene-10.6", usedforsecurity=False).hexdigest()
 
 
 def test_a_jar_module_without_its_jar_or_another_version_fails(tmp_path):

@@ -29,3 +29,7 @@ configuration. `package` says where the build left its output:
 
 Every file must carry the train's frozen version (`version`); a `-SNAPSHOT` build fails here. Archives are
 reproducible: sorted explicit members, no `.` root member, fixed owners and times.
+
+Maven Central refuses a published file without a `.md5` and a `.sha1` beside it, so the archive carries both (the bare
+hex digest) for every JAR and POM. They are computed from the packed bytes; checksum files the build left are dropped.
+Signatures come later, from the release file's signing job, and need no checksums.

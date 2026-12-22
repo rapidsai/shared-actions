@@ -602,6 +602,15 @@ if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" && -n "${RELEASE_CAN
     --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
     --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
     "${row_lock_reads[@]}" >"${row_locks_file}"
+elif [[ -n "${RELEASE_CANDIDATE_ROW_MATRIX:-}" && -n "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" ]]; then
+  # A runner-built docker row holds its own image locks the same way, not the receipt's digest (release run
+  # 51140599647 rebuilt all four docker rows when only the lock index's solve-cache record had changed).
+  row_locks_file="${workspace}/row-locks.json"
+  python3 "${script_directory}/row_key_inputs.py" image-locks \
+    --locks "${lock_source}" \
+    --arch "${RELEASE_CANDIDATE_ARCH}" \
+    --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
+    --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" >"${row_locks_file}"
 fi
 row_reuse_key=""
 if [[ -s "${key_build_inputs}" ]]; then

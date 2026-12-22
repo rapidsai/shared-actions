@@ -219,6 +219,43 @@ def row_locks(
     return locks
 
 
+# A runner-built rapidsai/docker row's image locks (release-scripts image_lock_plan, lock index schema 7): for its
+# architecture, CUDA version and Python, the miniforge, base and notebooks conda environments and the registry and apt
+# inputs the images are built from.
+IMAGE_LOCK_TARGETS = ("base", "inputs", "miniforge", "notebooks")
+
+
+def image_locks(receipt: dict[str, Any], *, arch: str, cuda_version: str, python_version: str) -> dict[str, Any]:
+    """The image lock records one runner-built docker row is built from, whole and in a canonical order.
+
+    The row's key holds these instead of the receipt's digest: release run 51140599647 rebuilt all four docker rows
+    when only the lock index's solve-cache record had changed. Each record is kept whole, closure digests included,
+    so any change to a lock the row's images are built from changes its key; locks of other rows never do. The row's
+    scope must match exactly one lock of each target: a train without them cannot key the images and fails.
+    """
+    if arch not in _CONDA_PLATFORMS:
+        raise ValueError(f"unsupported candidate architecture {arch!r}")
+    if not isinstance(cuda_version, str) or _CUDA_VERSION.fullmatch(cuda_version) is None:
+        raise ValueError(f"invalid CUDA version {cuda_version!r}")
+    if not python_version:
+        raise ValueError("a docker row needs a Python version to select its image locks")
+    if not isinstance(receipt, dict) or "image" not in receipt:
+        raise ValueError("the locks receipt has no image locks; the train was planned before image locks")
+    scope = {"arch": arch, "cuda": cuda_version, "python": python_version}
+    selected = [
+        record
+        for record in _lock_records(receipt, "image")
+        if isinstance(record.get("scope"), dict) and {name: record["scope"].get(name) for name in scope} == scope
+    ]
+    targets = sorted(str(record["scope"].get("target")) for record in selected)
+    if targets != list(IMAGE_LOCK_TARGETS):
+        raise ValueError(
+            f"the locks receipt must hold one image lock of each of {', '.join(IMAGE_LOCK_TARGETS)} for {scope}; "
+            f"found {targets}"
+        )
+    return {"schema_version": 1, "image": _canonical_order(selected)}
+
+
 _IMAGE_REPOSITORIES = ("ci-conda", "ci-wheel")
 _VARIANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _PINNED_BASE = re.compile(r"docker\.io/[a-z0-9._/-]+:[A-Za-z0-9._-]{1,128}@sha256:[0-9a-f]{64}\Z")
@@ -322,6 +359,10 @@ def main(argv: list[str] | None = None) -> int:
         choices=sorted({section for sections in _ROW_LOCK_SECTIONS.values() for section in sections}),
         help="A receipt section the row read; repeat for each.",
     )
+    docker = commands.add_parser("image-locks", help="Print the image locks a runner-built docker row is built from.")
+    docker.add_argument("--locks", required=True, type=Path, help="The train's locks receipt, already verified.")
+    for name in ("arch", "cuda-version", "python-version"):
+        docker.add_argument(f"--{name}", required=True)
     image = commands.add_parser("image-inputs", help="Print an image row's inputs, or nothing without base digests.")
     image.add_argument("--train", required=True, type=Path)
     image.add_argument("--image-row", required=True, help="The image matrix row, as JSON.")
@@ -339,6 +380,15 @@ def main(argv: list[str] | None = None) -> int:
                     cuda_version=args.cuda_version,
                     python_version=args.python_version,
                     reads=args.reads,
+                )
+            )
+        elif args.command == "image-locks":
+            _write(
+                image_locks(
+                    json.loads(args.locks.read_text()),
+                    arch=args.arch,
+                    cuda_version=args.cuda_version,
+                    python_version=args.python_version,
                 )
             )
         elif args.command == "versions":

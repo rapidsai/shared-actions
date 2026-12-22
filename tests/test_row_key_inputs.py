@@ -725,3 +725,132 @@ def test_cli_refuses_a_read_the_rows_locks_do_not_cover(tmp_path):
     assert result.returncode != 0  # noqa: S101
     assert "reads" in result.stderr  # noqa: S101
     assert result.stdout == ""  # noqa: S101
+
+
+# A runner-built rapidsai/docker row's image locks: per architecture, CUDA version and Python, the miniforge, base and
+# notebooks conda environments and the registry and apt inputs (release-scripts image_lock_plan, lock schema 7).
+IMAGE_TARGETS = ("miniforge", "base", "notebooks", "inputs")
+
+
+def _image_lock(arch, cuda, python, target, sha):
+    platform = {"amd64": "linux-64", "arm64": "linux-aarch64"}[arch]
+    name = "inputs.json" if target == "inputs" else f"{target}-explicit.txt"
+    return {
+        "scope": {"arch": arch, "cuda": cuda, "platform": platform, "python": python, "target": target},
+        "path": f"locks/image/{platform}/cuda-{cuda}/py{python}/{name}",
+        "sha256": sha * 64,
+        "closure_path": f"locks/image/{platform}/cuda-{cuda}/py{python}/{target}-closure.json",
+        "closure_sha256": sha * 64,
+    }
+
+
+def image_locks_receipt(**changes):
+    image = [
+        _image_lock(arch, cuda, "3.14", target, "e")
+        for arch in ("amd64", "arm64")
+        for cuda in ("12.9.1", "13.4.3")
+        for target in IMAGE_TARGETS
+    ]
+    return locks_receipt(**{"schema_version": 7, "image": image, **changes})
+
+
+DOCKER_ROW = {"arch": "arm64", "cuda_version": "13.4.3", "python_version": "3.14"}
+
+
+def test_a_docker_row_holds_exactly_its_four_image_locks():
+    locks = inputs.image_locks(image_locks_receipt(), **DOCKER_ROW)
+
+    assert set(locks) == {"schema_version", "image"}  # noqa: S101
+    assert sorted(record["scope"]["target"] for record in locks["image"]) == sorted(IMAGE_TARGETS)  # noqa: S101
+    assert {(r["scope"]["arch"], r["scope"]["cuda"], r["scope"]["python"]) for r in locks["image"]} == {  # noqa: S101
+        ("arm64", "13.4.3", "3.14")
+    }
+
+
+def test_a_docker_rows_image_locks_ignore_every_other_lock_and_the_receipts_bookkeeping():
+    """Run 51140599647 rebuilt all four docker rows when only the lock index's solve-cache record had changed."""
+    other = image_locks_receipt()
+    _replace(other, "image", lambda record: record["scope"]["arch"] == "amd64", sha256="9" * 64)
+    _replace(other, "conda", lambda _record: True, sha256="9" * 64)
+    other.update(sha256="1" * 64, solve_cache={"solved": 4})
+
+    assert inputs.image_locks(other, **DOCKER_ROW) == inputs.image_locks(image_locks_receipt(), **DOCKER_ROW)  # noqa: S101
+
+
+@pytest.mark.parametrize("field", ["sha256", "closure_sha256"])
+def test_a_changed_image_lock_of_the_row_changes_its_locks(field):
+    changed = _replace(
+        image_locks_receipt(),
+        "image",
+        lambda record: record["scope"] == {**record["scope"], "arch": "arm64", "cuda": "13.4.3", "target": "base"},
+        **{field: "9" * 64},
+    )
+
+    assert inputs.image_locks(changed, **DOCKER_ROW) != inputs.image_locks(image_locks_receipt(), **DOCKER_ROW)  # noqa: S101
+
+
+def test_record_order_does_not_change_a_docker_rows_image_locks():
+    reordered = image_locks_receipt()
+    reordered["image"].reverse()
+
+    assert inputs.image_locks(reordered, **DOCKER_ROW) == inputs.image_locks(image_locks_receipt(), **DOCKER_ROW)  # noqa: S101
+
+
+@pytest.mark.parametrize(
+    ("receipt", "row", "message"),
+    [
+        # A train planned before image locks, or one missing a target, cannot key the image exactly.
+        (locks_receipt(), DOCKER_ROW, "image"),
+        (image_locks_receipt(image="nope"), DOCKER_ROW, "list"),
+        (
+            image_locks_receipt(image=[r for r in image_locks_receipt()["image"] if r["scope"]["target"] != "inputs"]),
+            DOCKER_ROW,
+            "one image lock",
+        ),
+        (
+            image_locks_receipt(
+                image=[*image_locks_receipt()["image"], _image_lock("arm64", "13.4.3", "3.14", "base", "9")]
+            ),
+            DOCKER_ROW,
+            "one image lock",
+        ),
+        (image_locks_receipt(), {**DOCKER_ROW, "python_version": "3.13"}, "one image lock"),
+        (image_locks_receipt(), {**DOCKER_ROW, "cuda_version": "13"}, "one image lock"),
+        (image_locks_receipt(), {**DOCKER_ROW, "arch": "ppc64le"}, "architecture"),
+        (image_locks_receipt(), {**DOCKER_ROW, "python_version": ""}, "Python"),
+        (
+            image_locks_receipt(image=[{**image_locks_receipt()["image"][0], "sha256": "x"}]),
+            DOCKER_ROW,
+            "sha256",
+        ),
+    ],
+)
+def test_image_locks_the_row_cannot_be_keyed_from_exactly_fail(receipt, row, message):
+    with pytest.raises(ValueError, match=message):
+        inputs.image_locks(receipt, **row)
+
+
+def test_cli_prints_a_docker_rows_image_locks(tmp_path):
+    receipt = tmp_path / "locks-receipt.json"
+    receipt.write_text(json.dumps(image_locks_receipt()))
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "image-locks",
+            "--locks",
+            str(receipt),
+            "--arch",
+            "arm64",
+            "--cuda-version",
+            "13.4.3",
+            "--python-version",
+            "3.14",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert json.loads(result.stdout) == inputs.image_locks(image_locks_receipt(), **DOCKER_ROW)  # noqa: S101

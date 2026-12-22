@@ -463,15 +463,13 @@ def test_a_container_row_without_an_image_row_still_gets_no_key(tmp_path):
     assert not output.exists()  # noqa: S101
 
 
-@pytest.mark.parametrize("compute_row", ["image", "docker", "container"])
-def test_a_container_row_refuses_row_locks(tmp_path, compute_row):
-    # Container rows are keyed from their image inputs or the train's whole build inputs, never from per-row locks.
+@pytest.mark.parametrize("compute_row", ["image", "container"])
+def test_a_ci_image_row_refuses_row_locks(tmp_path, compute_row):
+    # CI image rows are keyed from their image inputs, never from per-row locks; a docker row's are its image locks.
     locks = tmp_path / "given-row-locks.json"
     locks.write_text(json.dumps(row_locks()))
     if compute_row == "image":
         result, output = image_compute(tmp_path, **{"row-locks": str(locks)})
-    elif compute_row == "docker":
-        result, output = docker_compute(tmp_path, **{"row-locks": str(locks)})
     else:
         result, output = compute(
             tmp_path, family="container", unit="container:ci-images", **{"runtime-image": None}, deps=upstream()
@@ -519,7 +517,23 @@ def docker_inputs(sources=None, **changes):
     return build_inputs(source_inputs=sources or DOCKER_SOURCES, **changes)
 
 
-def docker_compute(tmp_path, *, inputs=None, row=None, deps=None, **overrides):
+def image_locks(sha="e", arch="amd64", cuda="13.4.3", python="3.14"):
+    """row_key_inputs.py's image-locks document for a docker row: its four image locks."""
+    platform = {"amd64": "linux-64", "arm64": "linux-aarch64"}[arch]
+    return {
+        "schema_version": 1,
+        "image": [
+            {
+                "scope": {"arch": arch, "cuda": cuda, "platform": platform, "python": python, "target": target},
+                "path": f"locks/image/{platform}/cuda-{cuda}/py{python}/{target}",
+                "sha256": sha * 64,
+            }
+            for target in ("base", "inputs", "miniforge", "notebooks")
+        ],
+    }
+
+
+def docker_compute(tmp_path, *, inputs=None, row=None, deps=None, locks=None, **overrides):
     arguments = {
         "producer-repository": "rapidsai/docker",
         "unit": "container:rapids-docker",
@@ -530,10 +544,15 @@ def docker_compute(tmp_path, *, inputs=None, row=None, deps=None, **overrides):
         "row-entrypoint": "docker-images-build-release",
         "row-identity": json.dumps({"sha-pinned": "yes", "rapids-version": "26.12"}),
         "row-matrix": json.dumps(row or DOCKER_ROW),
-        "row-locks": None,
     }
     arguments.update(overrides)
-    return compute(tmp_path, inputs=inputs or docker_inputs(), deps=deps or upstream(dependency()), **arguments)
+    return compute(
+        tmp_path,
+        inputs=inputs or docker_inputs(),
+        deps=deps or upstream(dependency()),
+        locks=locks or image_locks(arch=arguments.get("arch", "amd64"), cuda=arguments["cuda-version"]),
+        **arguments,
+    )
 
 
 def docker_key(tmp_path, name, **overrides):
@@ -553,6 +572,8 @@ def test_a_docker_row_runs_in_no_candidate_image_and_is_keyed_by_its_matrix_row_
     assert record["row"]["unit"] == "container:rapids-docker"  # noqa: S101
     assert record["build_inputs"]["source_inputs"] == DOCKER_SOURCES  # noqa: S101
     assert record["upstream"] == [dependency()]  # noqa: S101
+    assert record["row_locks"] == image_locks()  # noqa: S101
+    assert "lock_receipt_sha256" not in record["build_inputs"]["train_inputs"]  # noqa: S101
     assert "runtime_image" not in record  # noqa: S101
 
 
@@ -592,6 +613,8 @@ def test_a_docker_row_runs_in_no_candidate_image_and_is_keyed_by_its_matrix_row_
         },
         {"row-entrypoint": "docker-images-build-release-v2"},
         {"row-identity": json.dumps({"sha-pinned": "yes", "rapids-version": "27.02"})},
+        # One of its image locks (a conda environment, a base image or its apt inputs) was solved again differently.
+        {"locks": image_locks(sha="9")},
     ],
 )
 def test_every_input_that_decides_a_docker_image_changes_its_key(tmp_path, change):
@@ -600,6 +623,14 @@ def test_every_input_that_decides_a_docker_image_changes_its_key(tmp_path, chang
 
 def test_a_docker_row_is_keyed_the_same_when_nothing_changed(tmp_path):
     assert docker_key(tmp_path, "one") == docker_key(tmp_path, "two")  # noqa: S101
+
+
+def test_a_docker_rows_key_ignores_the_trains_whole_locks_receipt(tmp_path):
+    """Run 51140599647 rebuilt all four docker rows when only the lock index's solve-cache record had changed: the
+    row's key held the digest of the whole receipt. It holds its own image locks instead, as package rows hold theirs.
+    """
+    relocked = docker_inputs(train_inputs={"lock_receipt_sha256": "e" * 64, "variant_receipt_sha256": "5" * 64})
+    assert docker_key(tmp_path, "one") == docker_key(tmp_path, "two", inputs=relocked)  # noqa: S101
 
 
 @pytest.mark.parametrize(
@@ -629,6 +660,15 @@ def test_a_docker_row_is_keyed_the_same_when_nothing_changed(tmp_path):
         {"inputs": docker_inputs({"schema_version": 1, "sources": {}, "build_tools": {}})},
         {"inputs": docker_inputs({**DOCKER_SOURCES, "sources": {"docker": DOCKER_SOURCES["sources"]["docker"]}})},
         {"inputs": docker_inputs({**DOCKER_SOURCES, "build_tools": {}})},
+        # It is keyed on its image locks; without them, or with the wrong ones, it would be keyed blind.
+        {"row-locks": None},
+        {"locks": {"schema_version": 1, "image": []}},
+        {"locks": {**image_locks(), "image": image_locks()["image"][:3]}},
+        {"locks": row_locks()},
+        {"locks": {**image_locks(), "conda": []}},
+        {"locks": image_locks(arch="arm64")},
+        {"locks": image_locks(cuda="12.9.1")},
+        {"locks": image_locks(python="3.13")},
     ],
 )
 def test_a_docker_row_that_cannot_be_keyed_exactly_fails_instead_of_sharing_or_skipping_a_key(tmp_path, overrides):
@@ -658,3 +698,14 @@ def test_candidate_setup_passes_the_row_matrix_to_the_key():
     action = (root / "action.yml").read_text()
     assert "RELEASE_CANDIDATE_ROW_MATRIX: ${{ inputs.row-matrix }}" in action  # noqa: S101
     assert "\n  row-matrix:\n" in action  # noqa: S101
+
+
+def test_candidate_setup_keys_a_docker_row_on_its_image_locks():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    branch = setup[setup.index('elif [[ -n "${RELEASE_CANDIDATE_ROW_MATRIX:-}"') :]
+    branch = branch[: branch.index("\nfi\n")]
+    assert 'row_key_inputs.py" image-locks' in branch  # noqa: S101
+    assert '--locks "${lock_source}"' in branch  # noqa: S101
+    for argument in ("--arch", "--cuda-version", "--python-version"):
+        assert argument in branch  # noqa: S101
+    assert '>"${row_locks_file}"' in branch  # noqa: S101

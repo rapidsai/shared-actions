@@ -24,6 +24,11 @@ upload's per-row history tells ci-conda and ci-wheel apart), the build, the tool
 inputs: its base images by digest, the refresh generation, the build policy and the tooling repositories. An image
 whose bases are not all pinned by digest gets no key.
 
+A runner-built rapidsai/docker row likewise holds its own image locks (``row_locks``, from row_key_inputs.py's
+``image-locks``: the miniforge, base and notebooks environments and the registry and apt inputs for its architecture,
+CUDA version and Python), not the receipt's digest (release run 51140599647 rebuilt all four docker rows when only the
+lock index's solve-cache record had changed).
+
 Writes the canonical record to --output and prints its SHA-256, the key.
 """
 
@@ -50,6 +55,9 @@ RUNNER_BUILT_UNITS = ("container:rapids-docker",)
 RUNNER_BUILT_ROW_FIELDS = ("ARCH", "CUDA_VER", "PYTHON_VER")
 RUNNER_BUILT_SOURCES = ("integration",)
 RUNNER_BUILT_TOOLS = ("dependency-file-generator", "rapids-metadata")
+# row_key_inputs.py IMAGE_LOCK_TARGETS: one lock of each for the docker row's architecture, CUDA version and Python.
+IMAGE_LOCK_TARGETS = ("base", "inputs", "miniforge", "notebooks")
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 DEVELOPMENT_TOOLING = "excluded for development"
 
 
@@ -88,7 +96,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--row-locks",
         default="",
-        help="A package row's lock records (row_key_inputs.py row-locks); required for every non-container row.",
+        help=(
+            "A package row's lock records (row_key_inputs.py row-locks), or a runner-built docker row's image locks "
+            "(row_key_inputs.py image-locks); required for both."
+        ),
     )
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
@@ -134,8 +145,8 @@ def main(argv: list[str] | None = None) -> int:
         build = {"entrypoint": args.row_entrypoint, "identity": identity}
 
     if args.family == "container":
-        if args.row_locks:
-            raise SystemExit("a container row is keyed without row locks")
+        if args.row_locks and args.unit not in RUNNER_BUILT_UNITS:
+            raise SystemExit("a CI image row is keyed without row locks")
     elif args.row_entrypoint and not args.row_locks:
         # Only a row that names its build gets a key; setup computes row locks for exactly those rows.
         raise SystemExit("a package row's key needs its row locks (--row-locks)")
@@ -244,6 +255,9 @@ def _runner_built_key(
     if build is None:
         print("no reuse key: the row names no build (entrypoint and inputs)", file=sys.stderr)
         return 0
+    if not args.row_locks:
+        raise SystemExit("a docker row's key needs its image locks (--row-locks from row_key_inputs.py image-locks)")
+    image_locks = _image_locks(_load(args.row_locks, "image locks"), args)
     record = {
         "schema_version": 1,
         "producer": {"repository": args.producer_repository, "sha": args.producer_sha},
@@ -257,10 +271,33 @@ def _runner_built_key(
         "matrix_row": row,
         "build": build,
         "implementation_revisions": revisions if tooling_in_keys else DEVELOPMENT_TOOLING,
-        "build_inputs": inputs,
+        "build_inputs": _without_locks_receipt(inputs),
+        "row_locks": image_locks,
         "upstream": sorted(dependencies, key=lambda item: json.dumps(item, sort_keys=True)),
     }
     return _write(record, args.output)
+
+
+def _image_locks(locks: object, args: argparse.Namespace) -> dict:
+    """The docker row's image locks as row_key_inputs.py image-locks gives them: one of each target, the row's scope."""
+    records = locks.get("image") if isinstance(locks, dict) else None
+    if not isinstance(locks, dict) or set(locks) != {"schema_version", "image"} or not isinstance(records, list):
+        raise SystemExit("a docker row's image locks must hold exactly schema_version and image")
+    scope = {"arch": args.arch, "cuda": args.cuda_version, "python": args.python_version}
+    targets = []
+    for record in records:
+        found = record.get("scope") if isinstance(record, dict) else None
+        if (
+            not isinstance(found, dict)
+            or {name: found.get(name) for name in scope} != scope
+            or not isinstance(record.get("path"), str)
+            or SHA256.fullmatch(str(record.get("sha256"))) is None
+        ):
+            raise SystemExit(f"a docker row's image lock is not one of its own ({scope}) with a path and sha256")
+        targets.append(found.get("target"))
+    if sorted(map(str, targets)) != list(IMAGE_LOCK_TARGETS):
+        raise SystemExit(f"a docker row's image locks must be one of each of {', '.join(IMAGE_LOCK_TARGETS)}")
+    return locks
 
 
 def _image_key(

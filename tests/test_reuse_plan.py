@@ -818,14 +818,15 @@ def current_record(tmp_path, job, row, references=()):
     return key_for(tmp_path, job, row, list(references), S3("candidate-store"))[1]
 
 
-def history(root, job, row, key_record, *, run="300", attempt="1", train=EARLIER, complete=True):
+def history(root, job, row, key_record, *, run="300", attempt="1", train=EARLIER, complete=True, artifact=None):
     """A previous build of the row, filed under the row as the upload files it."""
     repository = job["repository"].rsplit("/", 1)[-1]
     digest = reuse_plan.row_digest(key_record)
     key = hashlib.sha256(json.dumps(key_record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    artifact = artifact or f"{repository}_conda_cpp_{row['ARCH']}"
     put(
         root,
-        f"artifacts/{repository}/row-reuse-history/{digest}/{repository}_conda_cpp_{row['ARCH']}/{run}-{attempt}.json",
+        f"artifacts/{repository}/row-reuse-history/{digest}/{artifact}/{run}-{attempt}.json",
         json.dumps(
             {
                 "schema_version": 1,
@@ -1208,3 +1209,43 @@ def test_a_version_only_change_is_named_as_such():
     previous = {"build_inputs": {"versions": {"release_version": "26.12", "package_versions": {"conda": "26.12.00"}}}}
     current = {"build_inputs": {"versions": {"release_version": "26.12", "package_versions": {"conda": "26.12.01"}}}}
     assert reuse_plan._cause(current, previous) == "package versions changed"  # noqa: S101
+
+
+def _with_candidate_job(job):
+    return {**job, "identity": {**job["identity"], "candidate-job": job["id"]}}
+
+
+def test_a_row_is_compared_with_its_own_jobs_history_not_a_sibling_job_sharing_its_row(store, tmp_path):
+    # Planning run 50953275822 said 57 rows changed release-file settings (candidate-job, package-name, script):
+    # raft's libraft, pylibraft and raft-dask wheel jobs build the same row with the same entrypoint, so their history
+    # shares a row digest, and each row was compared with whichever job's build was listed first.
+    logger = _with_candidate_job(LOGGER_JOB)
+    row = logger["matrix"]["include"][0]
+    record = current_record(tmp_path, logger, row)
+    history(store, logger, row, changed(record, ("producer", "sha"), "0" * 40), run="300")
+    sibling = changed(record, ("build", "identity", "candidate-job"), "rapids-logger--conda-cpp-build-extra")
+    sibling = changed(sibling, ("build", "identity", "script"), "ci/build_extra.sh")
+    history(store, logger, row, sibling, run="350", artifact="rapids-logger_extra_amd64")
+    _, _, outcomes, _ = run_plan(tmp_path, {"schema_version": 1, "jobs": [KVIKIO_JOB, logger]})
+    expected = "builds: source: rapidsai/rapids-logger 0000000 → 1111111 (since run 300.1)"
+    assert (logger["id"], "13.4.3, 3.12, amd64", expected) in outcomes  # noqa: S101
+
+
+def test_a_row_with_only_a_sibling_jobs_history_has_no_earlier_build(store, tmp_path):
+    logger = _with_candidate_job(LOGGER_JOB)
+    row = logger["matrix"]["include"][0]
+    sibling = changed(current_record(tmp_path, logger, row), ("build", "identity", "candidate-job"), "other-job")
+    history(store, logger, row, sibling, artifact="rapids-logger_other_amd64")
+    _, _, outcomes, _ = run_plan(tmp_path, {"schema_version": 1, "jobs": [KVIKIO_JOB, logger]})
+    assert (logger["id"], "13.4.3, 3.12, amd64", "builds: no earlier build of this row") in outcomes  # noqa: S101
+
+
+def test_a_row_waiting_on_upstream_builds_names_the_nearest_one(store, tmp_path):
+    # Planning run 50939525338 named raft--cpp-build on cuml's Python rows, the first upstream job in manifest order,
+    # though they wait for cuml's own C++ rows, which build only because raft's do.
+    row = KVIKIO_JAVA_JOB["matrix"]["include"][0]
+    history(store, KVIKIO_JAVA_JOB, row, current_record(tmp_path, KVIKIO_JAVA_JOB, row))
+    manifest = {"schema_version": 1, "jobs": [LOGGER_JOB, KVIKIO_JOB, KVIKIO_JAVA_JOB]}
+    _, _, outcomes, _ = run_plan(tmp_path, manifest)
+    java = [outcome for job, _, outcome in outcomes if job == KVIKIO_JAVA_JOB["id"]]
+    assert java == ["builds: upstream: kvikio--cpp-build 13.4.3, 3.12, amd64 builds"]  # noqa: S101

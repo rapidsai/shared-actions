@@ -502,16 +502,23 @@ def _previous_build(
     s3: S3, job: dict[str, Any], record: dict[str, Any], context: dict[str, str], *, completed_only: bool = True
 ) -> tuple[dict[str, Any], str, str] | None:
     """The newest completed earlier build of this row, as (key record, run, attempt), or None; with
-    ``completed_only`` false, the newest earlier build whether or not its run completed."""
+    ``completed_only`` false, the newest earlier build whether or not its run completed.
+
+    The row digest names the producer, row and entrypoint, so jobs of one repository that build the same row with the
+    same entrypoint (raft's libraft, pylibraft and raft-dask wheels) file their history under one digest, one folder
+    per artifact. Only a build of the same release job (its candidate-job) is this row's: planning run 50953275822
+    compared 57 rows with a sibling job's build and said their release-file settings had changed.
+    """
     repository = job["repository"].rsplit("/", 1)[-1]
     prefix = f"{context['content_prefix']}/{repository}/row-reuse-history/{row_digest(record)}/"
-    runs: dict[tuple[int, int], str] = {}
+    candidate_job = _candidate_job(record)
+    runs: dict[tuple[int, int], list[str]] = {}
     for key in s3.keys(prefix):
         parts = key.removeprefix(prefix).split("/")
         match = _HISTORY_RUN.fullmatch(parts[-1]) if len(parts) == 2 else None
         if match is not None and SAFE.fullmatch(parts[0]) and match[1] != context["run_id"]:
-            runs.setdefault((int(match[1]), int(match[2])), key)
-    for (run, attempt), key in sorted(runs.items(), reverse=True):
+            runs.setdefault((int(match[1]), int(match[2])), []).append(key)
+    for (run, attempt), key in ((run, key) for run, keys in sorted(runs.items(), reverse=True) for key in sorted(keys)):
         data = s3.get(key)
         try:
             entry = json.loads(data) if data is not None else None
@@ -521,6 +528,7 @@ def _previous_build(
             isinstance(entry, dict)
             and isinstance(entry.get("key_record"), dict)
             and HEX64.fullmatch(str(entry.get("train_sha256")))
+            and _candidate_job(entry["key_record"]) == candidate_job
             and (
                 not completed_only
                 or _completed(s3, context["train_prefix"], entry["train_sha256"], str(run), str(attempt))
@@ -528,6 +536,11 @@ def _previous_build(
         ):
             return entry["key_record"], str(run), str(attempt)
     return None
+
+
+def _candidate_job(record: dict[str, Any]) -> Any:
+    """The release job a key record was built for, or None for a record that names none."""
+    return ((record.get("build") or {}).get("identity") or {}).get("candidate-job")
 
 
 def _short(value: Any) -> str:
@@ -843,6 +856,7 @@ def plan(
                     ]
                 rest = [row for row in job["matrix"]["include"] if row not in waiting]
                 if building:
+                    nearest = _nearest_upstream(job, building, upstream_of, jobs_by_id)
                     # The row can't be looked up, but its own previous build says whether something of its own changed;
                     # failing that, the cause is the matching row of the first upstream job that builds.
                     rows[job["id"]] = rows.get(job["id"], []) + [
@@ -859,7 +873,7 @@ def plan(
                                 image_map,
                                 workspace,
                                 context,
-                                _upstream_text(building[0], missed_rows[building[0]], row),
+                                _upstream_text(nearest, missed_rows[nearest], row),
                             ),
                             True,
                         )
@@ -991,6 +1005,21 @@ _SERVER = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]+)?\Z")
 def _linked(outcome: str, runs_url: str) -> str:
     """Make each "run <id>.<attempt>" a link to that run attempt."""
     return _RUN_REFERENCE.sub(lambda match: f"[{match[0]}]({runs_url}/{match[1]}/attempts/{match[2]})", outcome)
+
+
+def _nearest_upstream(
+    job: dict[str, Any], building: list[str], upstream_of: dict[str, set[str]], jobs_by_id: dict[str, dict[str, Any]]
+) -> str:
+    """The building upstream job a row waits for most directly: one no other building upstream job waits for, of the
+    row's own repository if there is one, else the first in manifest order.
+
+    ``building`` is in manifest order and holds every upstream job that builds, through the unit closure, so its first
+    job is usually the farthest: planning run 50939525338 named raft--cpp-build on cuml's Python rows, which wait for
+    cuml's C++ rows, which build because raft's do.
+    """
+    nearest = [up for up in building if not any(up in upstream_of[other] for other in building if other != up)]
+    own = [up for up in nearest if jobs_by_id[up]["repository"] == job["repository"]]
+    return (own or nearest)[0]
 
 
 def _upstream_text(job_id: str, missed: list[dict[str, str]], row: dict[str, str]) -> str:

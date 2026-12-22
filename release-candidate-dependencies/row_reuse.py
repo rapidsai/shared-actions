@@ -407,6 +407,11 @@ def main(argv: list[str] | None = None) -> int:
         help="On a hit, copy the reused artifacts' payloads with a matching file name into --into.",
     )
     parser.add_argument("--into", type=Path, help="The directory --fetch-payloads writes to.")
+    parser.add_argument(
+        "--unplanned",
+        action="store_true",
+        help="The row is not in the release run's reuse plan (rapidsai/docker's images), so reusing it is expected.",
+    )
     args = parser.parse_args(argv)
     if bool(args.fetch_payloads) != bool(args.into):
         raise SystemExit("--fetch-payloads and --into are given together")
@@ -432,6 +437,14 @@ def main(argv: list[str] | None = None) -> int:
             output.write("reused=false\n")
             return 0
         bind_reuse(s3, args, chosen)
+        # The release run's plan takes the rows it reuses out of the build matrix, so a row that reuses here was
+        # planned to build for a reason that was not so. Planning run 50939525338 predicted 56 builds that all reused
+        # here, and nothing on the run page said so; an annotation is listed there.
+        if not args.unplanned:
+            print(
+                "::notice title=Planned build reused::The reuse plan said this row builds, but run "
+                f"{chosen[0]}.{chosen[1]} has a build with the same reuse key; reused {', '.join(sorted(chosen[2]))}."
+            )
         if args.fetch_payloads:
             for name in fetch_payloads(s3, chosen[2], args.fetch_payloads, args.into):
                 print(f"Fetched {name} from run {chosen[0]}.{chosen[1]}.")

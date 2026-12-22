@@ -655,3 +655,31 @@ def test_a_file_already_in_the_directory_with_other_content_is_not_overwritten(t
 def test_the_reuse_command_passes_its_arguments_through():
     setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
     assert r'--github-output "${GITHUB_OUTPUT:?}" "$@"\n' in setup  # noqa: S101
+
+
+def test_a_row_reused_at_run_time_is_flagged_as_a_planned_build_that_was_not_needed(tmp_path):
+    # The release run's own plan drops the rows it reuses from the build matrix, so a row that reaches this step and
+    # reuses was planned to build: planning run 50939525338 predicted 56 builds, and every one that ran reused instead,
+    # with nothing on the run page to say so.
+    index_run(tmp_path / "s3")
+    result, outputs = run_reuse(tmp_path)
+    assert result.returncode == 0, result.stderr  # noqa: S101
+    assert outputs["reused"] == "true"  # noqa: S101
+    assert (  # noqa: S101
+        f"::notice title=Planned build reused::The reuse plan said this row builds, but run 400.1 has a build with "
+        f"the same reuse key; reused {ARTIFACT}." in result.stdout.splitlines()
+    )
+
+
+def test_a_row_that_builds_is_not_flagged(tmp_path):
+    result, outputs = run_reuse(tmp_path)
+    assert outputs == {"reused": "false"}  # noqa: S101
+    assert "::notice" not in result.stdout  # noqa: S101
+
+
+def test_a_row_outside_the_reuse_plan_reuses_without_a_flag(tmp_path):
+    # rapidsai/docker's images are not in the release run's reuse plan; reusing them here is the normal path.
+    index_run(tmp_path / "s3")
+    result, outputs = run_reuse(tmp_path, extra=("--unplanned",))
+    assert outputs["reused"] == "true"  # noqa: S101
+    assert "::notice" not in result.stdout  # noqa: S101

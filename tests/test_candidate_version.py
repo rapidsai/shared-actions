@@ -14,7 +14,6 @@ ROOT = Path(__file__).parents[1]
 VERSION_OVERRIDE = ROOT / "release-candidate-dependencies" / "install-version-override.sh"
 SOURCE_VERSION_SELECTOR = ROOT / "release-candidate-dependencies" / "select-cmake-source-version.sh"
 UNIT_VERSION_SELECTOR = ROOT / "release-candidate-dependencies" / "select-unit-version.sh"
-UCXX_VERSION_PREPARATION_TEST = ROOT / "tests" / "test_prepare_ucxx_wheel_version.sh"
 SETUP_SCRIPT = ROOT / "release-candidate-dependencies" / "setup.sh"
 
 
@@ -69,7 +68,7 @@ def test_candidate_version_overrides_train_gha_tools_generator(tmp_path):
     [
         ("wheel:kvikio", {}, "26.12.00"),
         ("wheel:rapids-logger", {"conda:rapids-logger": "0.3.0"}, "0.3.0"),
-        ("wheel:ucxx", {"conda:ucxx": "0.53"}, "0.53.0"),
+        ("wheel:ucxx", {"conda:ucxx": "0.53.00"}, "0.53.00"),
     ],
 )
 def test_candidate_cmake_source_version_uses_frozen_conda_contract(tmp_path, unit_id, unit_versions, expected):
@@ -98,7 +97,7 @@ def test_candidate_cmake_source_version_uses_frozen_conda_contract(tmp_path, uni
 
 @pytest.mark.parametrize(
     ("unit_id", "expected"),
-    [("conda:ucxx", "0.53"), ("wheel:ucxx", "0.53"), ("maven:cuvs-java", "26.12.0")],
+    [("conda:ucxx", "0.53.00"), ("wheel:ucxx", "0.53.0"), ("maven:cuvs-java", "26.12.0")],
 )
 def test_candidate_unit_version_selector_preserves_exact_train_package_version(tmp_path, unit_id, expected):
     train_file = tmp_path / "release-train.json"
@@ -107,7 +106,7 @@ def test_candidate_unit_version_selector_preserves_exact_train_package_version(t
             {
                 "version_contract": {
                     "package_versions": {"conda": "26.12.00", "wheel": "26.12.0", "maven": "26.12.0"},
-                    "unit_package_versions": {"conda:ucxx": "0.53", "wheel:ucxx": "0.53"},
+                    "unit_package_versions": {"conda:ucxx": "0.53.00", "wheel:ucxx": "0.53.0"},
                 },
                 "release_units": [
                     {"id": "conda:ucxx", "version_profile": "conda"},
@@ -309,14 +308,3 @@ def test_candidate_setup_exports_global_release_and_unit_versions_separately():
     assert "select-unit-version.sh" in source
     assert "printf 'RAPIDS_RELEASE_CANDIDATE_VERSION=%s\\n'" in source
     assert "printf 'RAPIDS_RELEASE_CANDIDATE_UNIT_VERSION=%s\\n'" in source
-
-
-def test_ucxx_wheel_package_versions_are_materialized_for_exact_catalog_identity():
-    result = subprocess.run(
-        ["bash", str(UCXX_VERSION_PREPARATION_TEST)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode == 0, result.stderr

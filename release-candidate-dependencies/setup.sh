@@ -323,11 +323,6 @@ candidate_unit_version="$(bash "${script_directory}/select-unit-version.sh" \
   echo "release train has no valid version contract for ${candidate_unit_id}" >&2
   exit 1
 }
-if [[ "${candidate_unit_id}" == "wheel:ucxx" ]]; then
-  require_value GITHUB_WORKSPACE "${GITHUB_WORKSPACE:-}"
-  bash "${script_directory}/prepare-ucxx-wheel-version.sh" \
-    "${GITHUB_WORKSPACE}" "${candidate_unit_id}" "${candidate_unit_version}"
-fi
 source_manifest="${workspace}/source-manifest.json"
 python3 "${script_directory}/write_source_manifest.py" \
   --train "${workspace}/release-train.json" --output "${source_manifest}"

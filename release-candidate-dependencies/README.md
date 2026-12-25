@@ -159,12 +159,11 @@ materialize a train-owned source in a container:
   version). This keeps RAPIDS CMake's padded source version distinct from the
   Python wheel's normalized wheel version; project-specific Conda overrides,
   such as rapids-logger's `0.3.0`, remain intact.
-- UCXX declares its Conda and wheel package version as `0.53`, while its source
-  root version is `0.53.00`. For the `wheel:ucxx` unit only, the resolver
-  validates the three frozen metadata symlinks and materializes their contents
-  as the exact unit version before the build. The CMake generator separately
-  receives `0.53.0`, which satisfies UCXX's three-component CMake parser while
-  leaving wheel metadata at the exact frozen `0.53` string.
+- UCXX has its own version and needs no special handling: its train freezes
+  `0.53.00` for Conda and `0.53.0` for wheels, as `26.12.00` and `26.12.0` for
+  the other projects. The wheel build writes the Conda version to `VERSION`, and
+  the build backend normalizes it. Collection refuses a package whose version
+  is not the frozen one.
 
 Source repositories that are not represented by the frozen train are not
 available through these mappings. Callers must fail closed instead of cloning

@@ -5,7 +5,8 @@ apk update
 apk --no-cache add \
     coreutils \
     curl \
-    jq
+    jq \
+    openssl
 EOF
 
 COPY entrypoint.sh /entrypoint.sh

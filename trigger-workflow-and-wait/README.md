@@ -8,9 +8,11 @@ GitHub Action for trigger a workflow from another workflow. The action then wait
 | -------------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------ |
 | `owner`              | True     | N/A     | Owner of the repository where the workflow is contained.                                               |
 | `repo`               | True     | N/A     | Repository where the workflow is contained.                                                            |
-| `github_token`       | True     | N/A     | GitHub access token with access to the repository. It is recommended you put this token under secrets. |
+| `github_token`       | False    | N/A     | GitHub access token with access to the repository. Give this or the two `app_*` inputs, not both.      |
+| `app_client_id`      | False    | N/A     | Client ID of a GitHub App installed on `owner/repo`. Use with `app_private_key`.                       |
+| `app_private_key`    | False    | N/A     | PEM private key of that App. Put it under secrets.                                                     |
 | `workflow_file_name` | True     | N/A     | File in .github/workflows to run (e.g. 'build.yaml')                                                   |
-| `github_user`        | False    | N/A     | GitHub user whose access token is being used to trigger the workflow.                                  |
+| `github_user`        | False    | N/A     | GitHub user whose access token is being used to trigger the workflow. Defaults to `<app-slug>[bot]` with App credentials. |
 | `ref`                | False    | main    | git reference (e.g. branch, tag, or commit SHA) for the workflow run.                                  |
 | `wait_interval`      | False    | 10      | Delay (in seconds) between checks for result of run.                                                   |
 | `client_payload`     | False    | `{}`    | Payload to pass to the workflow, must be a JSON string                                                 |
@@ -39,6 +41,26 @@ From https://github.com/rapidsai/workflows
     wait_workflow: true
 ```
 
+## Authenticating as a GitHub App
+
+Instead of a personal access token, give the App's client ID and private key:
+
+```yaml
+- uses: rapidsai/shared-actions/trigger-workflow-and-wait@main
+  with:
+    owner: rapidsai
+    repo: rmm
+    app_client_id: ${{ vars.NIGHTLY_APP_CLIENT_ID }}
+    app_private_key: ${{ secrets.NIGHTLY_APP_PRIVATE_KEY }}
+    workflow_file_name: build.yaml
+    wait_interval: 120
+```
+
+The App must be installed on `owner/repo` with read and write access to Actions.
+The action mints an installation token narrowed to that one repository and to Actions, and mints a new one when fewer than ten minutes remain.
+Installation tokens last one hour, so a token minted once by `actions/create-github-app-token` and passed as `github_token` would expire while waiting on a long build.
+Runs dispatched this way are attributed to `<app-slug>[bot]`, which the action uses to find the run it triggered.
+
 ## Testing
 
 To test locally:
@@ -61,6 +83,8 @@ INPUT_TRIGGER_WORKFLOW=true \
 INPUT_WAIT_WORKFLOW=true \
 bash entrypoint.sh
 ```
+
+The authentication tests run with `tests/trigger_workflow_and_wait_auth_test.sh`; they stub `curl` and need GNU `date`, `jq` and `openssl`.
 
 ## History
 

@@ -795,6 +795,10 @@ if [[ -n "${original_cmake}" ]]; then
   chmod +x "${tools}/cmake"
 fi
 
+# rapids-pip-retry runs this instead of `python -m pip`; it drops PIP_BUILD_CONSTRAINT where pip refuses it.
+cp "${script_directory}/pip.sh" "${tools}/candidate-pip"
+chmod +x "${tools}/candidate-pip"
+
 printf 'RELEASE_CANDIDATE_DEPENDENCY_MANIFESTS=%s\n' "${manifests}" >>"${GITHUB_ENV}"
 
 if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
@@ -1007,6 +1011,7 @@ fi
     printf 'PIP_CONSTRAINT=%s\n' "${wheel_constraint}"
     # pip takes the build tools of an isolated build from this one only.
     printf 'PIP_BUILD_CONSTRAINT=%s\n' "${wheel_constraint}"
+    printf 'RAPIDS_PIP_EXE=%s\n' "${tools}/candidate-pip"
     printf 'UV_CONSTRAINT=%s\n' "${wheel_constraint}"
   fi
   printf 'PIP_FIND_LINKS=%s\n' "${wheelhouse}${PIP_FIND_LINKS:+ ${PIP_FIND_LINKS}}"

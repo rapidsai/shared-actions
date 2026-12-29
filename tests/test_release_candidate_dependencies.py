@@ -1454,6 +1454,8 @@ def test_candidate_setup_constrains_the_build_tools_pip_installs():
     for variable in ("PIP_CONSTRAINT", "PIP_BUILD_CONSTRAINT", "UV_CONSTRAINT"):
         if f'{variable}=%s\\n\' "${{wheel_constraint}}"' not in block:
             pytest.fail(f"candidate builds do not set {variable}")
+    if 'RAPIDS_PIP_EXE=%s\\n\' "${tools}/candidate-pip"' not in block:
+        pytest.fail("rapids-pip-retry does not run the wrapper that drops the build constraint pip refuses")
 
 
 # cudf's Maven build installs cmake and ninja with uv in the ci-wheel image. gha-tools' rapids-init-uv refuses a

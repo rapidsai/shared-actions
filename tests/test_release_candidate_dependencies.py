@@ -1445,6 +1445,17 @@ def test_candidate_setup_gives_uv_the_wheelhouse_and_constraints():
         pytest.fail(f"candidate uv inputs are incomplete: {missing}")
 
 
+def test_candidate_setup_constrains_the_build_tools_pip_installs():
+    # pip 26.3.1 does not apply PIP_CONSTRAINT to an isolated build's tools, so dask-cuda's Python 3.12 wheel build took
+    # the rpds-py locked for Python 3.14, which has no 3.12 wheel in the escrow (release run 52553831098).
+    setup = _SETUP.read_text()
+
+    block = setup.split('if [[ -n "${wheel_constraint}" ]]; then\n    printf', 1)[1].split("\n  fi\n", 1)[0]
+    for variable in ("PIP_CONSTRAINT", "PIP_BUILD_CONSTRAINT", "UV_CONSTRAINT"):
+        if f'{variable}=%s\\n\' "${{wheel_constraint}}"' not in block:
+            pytest.fail(f"candidate builds do not set {variable}")
+
+
 # cudf's Maven build installs cmake and ninja with uv in the ci-wheel image. gha-tools' rapids-init-uv refuses a
 # candidate build without the train's constraints, and setup exported them only for wheel rows, so every cudf
 # java-build row failed (release run 46461538619).

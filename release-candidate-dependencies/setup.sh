@@ -1005,6 +1005,8 @@ fi
   # uv reads neither PIP_CONSTRAINT nor PIP_FIND_LINKS; without these it resolves RAPIDS wheels from its indexes.
   if [[ -n "${wheel_constraint}" ]]; then
     printf 'PIP_CONSTRAINT=%s\n' "${wheel_constraint}"
+    # pip takes the build tools of an isolated build from this one only.
+    printf 'PIP_BUILD_CONSTRAINT=%s\n' "${wheel_constraint}"
     printf 'UV_CONSTRAINT=%s\n' "${wheel_constraint}"
   fi
   printf 'PIP_FIND_LINKS=%s\n' "${wheelhouse}${PIP_FIND_LINKS:+ ${PIP_FIND_LINKS}}"

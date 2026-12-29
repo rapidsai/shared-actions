@@ -18,6 +18,10 @@ the references just bound. Each eligible row's key is computed with the same mod
 (row_reuse.py), and bound on a hit. Any other row is left to build; its in-row check can still reuse it once its
 upstream finished.
 
+A patch train's unpatched repositories are not decided at all: every artifact of theirs is bound from the base train
+first (carry_base.py), and all their jobs are reused. They include the manifest's ``whole_jobs``, builds with no rows
+here (the CI image indexes, rapidsai/docker's images), which other trains always run.
+
 Writes to --github-output:
 - ``matrices``: JSON object, job id -> the matrix of its rows that build (only jobs with such rows);
 - ``reused-jobs``: JSON list of the jobs whose every row was reused, which the release file skips;
@@ -46,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
+from carry_base import Carried, CarryError, carried_files, carried_image, carry_base
 from row_key_inputs import build_inputs, image_inputs, image_key, image_refresh, row_locks, upstream_document
 from row_reuse import HEX64, S3, SAFE, Miss, _canonical, _completed, _json, _verify, bind_reuse, find_reuse
 from row_reuse_key import DEVELOPMENT_TOOLING
@@ -134,6 +139,65 @@ def _validate_manifest(manifest: Any) -> list[dict[str, Any]]:
     if len(set(keys)) != len(keys):
         raise PlanError("two image jobs build the same image")
     return _in_dependency_order(jobs)
+
+
+def _whole_jobs(manifest: dict[str, Any], every_job: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The builds the plan has no rows of. Only a patch train needs them, and a release file older than it has none."""
+    jobs = manifest.get("whole_jobs")
+    if not isinstance(jobs, list):
+        raise PlanError("this release file cannot carry a base train; its reuse manifest names no whole_jobs")
+    ids = {job["id"] for job in every_job}
+    for job in jobs:
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if not isinstance(job_id, str) or _JOB.fullmatch(job_id) is None or job_id in ids:
+            raise PlanError(f"manifest whole job id is invalid or repeated: {job_id!r}")
+        ids.add(job_id)
+        if not isinstance(job.get("repository"), str) or _REPOSITORY.fullmatch(job["repository"]) is None:
+            raise PlanError(f"{job_id}: invalid repository")
+    return jobs
+
+
+def _repository_name(job: dict[str, Any]) -> str:
+    return job["repository"].rsplit("/", 1)[-1]
+
+
+def _carry(
+    s3: S3,
+    train: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    workspace: Path,
+    *,
+    train_sha256: str,
+    run_id: str,
+    run_attempt: str,
+    train_prefix: str,
+) -> Carried:
+    """Bind a patch train's unpatched repositories to its base's artifacts, before anything is decided or built."""
+    try:
+        repositories = set(carried_files(train))
+        patched = set(train["patch"]["repositories"])
+        unknown = sorted({_repository_name(job) for job in jobs} - repositories - patched)
+        if unknown:
+            raise PlanError(
+                f"the release file builds {', '.join(unknown)}, which the patch neither carries nor patches"
+            )
+        if not isinstance(s3, PlanningStore):
+            _require_bound(s3, train_prefix, train_sha256, run_id, [{"repository": name} for name in repositories])
+        directory = workspace / "base-train"
+        directory.mkdir(exist_ok=True)
+        base, _ = _load_train(s3, train_prefix, train["patch"]["base_train_sha256"], directory)
+        return carry_base(
+            s3,
+            train,
+            base,
+            train_sha256=train_sha256,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            train_prefix=train_prefix,
+            workers=_workers(),
+        )
+    except CarryError as error:
+        raise PlanError(str(error)) from error
 
 
 def _in_dependency_order(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -742,6 +806,8 @@ def plan(
     wave (images 0, then each package wave), outcome and, for a hit, what ``_hit`` records.
 
     A ``PlanningStore`` plans a train before it has a run: nothing is written, and no repository is bound yet.
+
+    In a patch train every job of an unpatched repository is reused from the base train, whole jobs included.
     """
     if not HEX64.fullmatch(train_sha256) or not run_id.isdigit() or not run_attempt.isdigit():
         raise PlanError("invalid train digest, run id or run attempt")
@@ -755,6 +821,21 @@ def plan(
     if not isinstance(s3, PlanningStore):
         _require_bound(s3, train_prefix, train_sha256, run_id, every_job)
     recorded: list[dict[str, Any]] = decisions if decisions is not None else []
+    carried: Carried | None = None
+    whole_jobs: list[dict[str, Any]] = []
+    if "patch" in train:
+        whole_jobs = _whole_jobs(manifest, every_job)
+        carried = _carry(
+            s3,
+            train,
+            [*every_job, *whole_jobs],
+            workspace,
+            train_sha256=train_sha256,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            train_prefix=train_prefix,
+        )
+        whole_jobs = [job for job in whole_jobs if _repository_name(job) in carried.repositories]
     image_jobs = [job for job in every_job if job["family"] == "container"]
     jobs = [job for job in every_job if job["family"] != "container"]
 
@@ -791,6 +872,27 @@ def plan(
     decided: set[str] = set()
     pending = list(jobs)
     wave_number = 0
+    for job in every_job if carried is not None else []:
+        if carried is None or _repository_name(job) not in carried.repositories:
+            continue
+        outcome = f"reused from run {carried.run}.{carried.attempt}"
+        for row in job["matrix"]["include"]:
+            if job["family"] == "container":
+                try:
+                    image = _reused_image(s3, row, carried_image(carried, row))
+                except CarryError as error:
+                    raise PlanError(str(error)) from error
+                key = image_key(row)
+                if image_map.setdefault(key, image) != image:
+                    raise PlanError(f"{key}: the given image map names {image_map[key]}, not the carried {image}")
+            outcomes.append((job["id"], _label(row), outcome))
+            recorded.append(_decision(job, row, 0, outcome))
+        reused.add(job["id"])
+        decided.add(job["id"])
+        if job["family"] != "container":
+            # Every artifact of the unit: which job of the repository built one does not matter to its consumers.
+            bound[job["id"]] = carried.of_unit(job["unit"])
+    pending = [job for job in pending if job["id"] not in decided]
     with ThreadPoolExecutor(max_workers=_workers()) as pool:
         # The first wave: every CI image row. A package row's key holds its image's digest, so images come first.
         image_rows = {
@@ -799,8 +901,11 @@ def plan(
                 for row in job["matrix"]["include"]
             ]
             for job in image_jobs
+            if job["id"] not in decided
         }
         for job in image_jobs:
+            if job["id"] in decided:
+                continue
             missed = []
             for row, future in image_rows[job["id"]]:
                 image, outcome, hit = future.result()
@@ -881,7 +986,9 @@ def plan(
                     ]
                     continue
                 upstream = sorted(upstream_of[job["id"]], key=order.__getitem__)
-                records = _catalog_records(s3, [ref for name in upstream for ref in bound[name]])
+                # Two jobs of one carried unit are bound to the same references.
+                unique = {(ref["repository"], ref["source_artifact"]): ref for name in upstream for ref in bound[name]}
+                records = _catalog_records(s3, list(unique.values()))
                 rows[job["id"]] = rows.get(job["id"], []) + [
                     (
                         row,
@@ -936,6 +1043,7 @@ def plan(
     reused_jobs = sorted(reused & set(image_order), key=image_order.__getitem__) + sorted(
         reused - set(image_order), key=order.__getitem__
     )
+    reused_jobs += [job["id"] for job in whole_jobs]
     return matrices, reused_jobs, outcomes, image_map
 
 
@@ -1505,6 +1613,8 @@ def apply_plan(
         raise PlanError("invalid train digest, run id or run attempt")
     every_job = _validate_manifest(manifest)
     train, _ = _load_train(store, train_prefix, train_sha256, workspace)
+    if "patch" in train:
+        raise PlanError("a recorded reuse plan does not carry a patch train's base; use mode run")
     _require_bound(store, train_prefix, train_sha256, run_id, every_job)
     recorded = _latest_plan(store, train_prefix, train_sha256)
     if recorded.get("train_sha256") != train_sha256:

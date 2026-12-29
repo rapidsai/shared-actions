@@ -125,6 +125,18 @@ versions, same-run inputs against this run's bindings, wave by wave) before
 binding it. Keys are not computed again. A hit that no longer holds stops the
 run; Create/Update Train plans again.
 
+A patch train (one with a `patch` record) rebuilds only the repositories it
+patches. For every other repository the plan binds all of the base train's
+artifacts at once (`carry_base.py`), because a key holds the train's version
+map, which a patch changes. It takes the newest completed run of the base whose
+catalogs hold exactly the files the train lists in `patch.carried_artifacts`,
+checks every payload against its artifact index, and only then writes the
+references and bindings. Every job of those repositories is in `reused-jobs`,
+including the manifest's `whole_jobs`: builds whose rows this plan does not
+decide (the CI image indexes, rapidsai/docker's images). A missing, unapproved
+or changed file, or a manifest without `whole_jobs`, stops the run; a carried
+repository is never rebuilt instead. `mode: apply` refuses a patch train.
+
 CMake never downloads rapids-cmake in a candidate build. Create/Update Train runs
 `stage-rapids-cmake.sh` once per train: it fetches the train's pinned commit with
 git (retried), checks it, and stores a reproducible tarball at

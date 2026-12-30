@@ -1,0 +1,6 @@
+boto3==1.44.1
+jsonschema
+packaging
+pytest
+pytest-xdist
+pyyaml

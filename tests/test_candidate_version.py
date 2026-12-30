@@ -13,6 +13,7 @@ ROOT = Path(__file__).parents[1]
 VERSION_OVERRIDE = ROOT / "release-candidate-dependencies" / "install-version-override.sh"
 SOURCE_VERSION_SELECTOR = ROOT / "release-candidate-dependencies" / "select-cmake-source-version.sh"
 UNIT_VERSION_SELECTOR = ROOT / "release-candidate-dependencies" / "select-unit-version.sh"
+SETUP_SCRIPT = ROOT / "release-candidate-dependencies" / "setup.sh"
 
 
 def _run_override(
@@ -287,3 +288,22 @@ def test_missing_candidate_version_leaves_train_generator_unchanged(tmp_path):
     environment["PATH"] = f"{train_tools}:{environment['PATH']}"
     generated = subprocess.run(["rapids-generate-version"], check=True, capture_output=True, text=True, env=environment)
     assert generated.stdout == "26.10.00a28\n"
+
+
+def test_candidate_setup_installs_override_before_adding_candidate_tools_to_path():
+    source = SETUP_SCRIPT.read_text()
+
+    install = source.index('install-version-override.sh" "${tools}"')
+    source_version = source.index('RELEASE_CANDIDATE_ARTIFACT_FAMILY}" == "wheel"')
+    path_add = source.index('printf \'%s\\n\' "${tools}" >>"${GITHUB_PATH}"')
+
+    assert source_version < install
+    assert install < path_add
+
+
+def test_candidate_setup_exports_global_release_and_unit_versions_separately():
+    source = SETUP_SCRIPT.read_text()
+
+    assert "select-unit-version.sh" in source
+    assert "printf 'RAPIDS_RELEASE_CANDIDATE_VERSION=%s\\n'" in source
+    assert "printf 'RAPIDS_RELEASE_CANDIDATE_UNIT_VERSION=%s\\n'" in source

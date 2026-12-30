@@ -121,6 +121,29 @@ if [[ "${train_inputs_only}" == "true" ]]; then
     exit 1
   fi
 fi
+# A row reuse key from dependency setup must match its record before anything is
+# uploaded; the index entry under it is written last.
+row_reuse_key="${RELEASE_CANDIDATE_ROW_REUSE_KEY:-}"
+row_reuse_key_file="${RELEASE_CANDIDATE_ROW_REUSE_KEY_FILE:-}"
+if [[ -n "${row_reuse_key}" ]] && [[ ! "${row_reuse_key}" =~ ^[0-9a-f]{64}$ || ! -f "${row_reuse_key_file}" \
+  || "$(sha256sum "${row_reuse_key_file}" | awk '{print $1}')" != "${row_reuse_key}" ]]; then
+  echo "RELEASE_CANDIDATE_ROW_REUSE_KEY does not match its key record" >&2
+  exit 1
+fi
+# The same-run artifacts the row consumed, as the downloader recorded them. A
+# later run reuses the row only if it has the same digests for them.
+same_run_inputs_json='[]'
+if [[ -n "${row_reuse_key}" ]]; then
+  same_run_inputs_file="${RELEASE_CANDIDATE_SAME_RUN_INPUTS:-}"
+  if [[ ! -f "${same_run_inputs_file}" ]] || ! same_run_inputs_json="$(jq -cs '
+      if all(.[]; type == "object" and (keys == ["artifact", "build_input_digest"])
+        and (.artifact | type == "string" and test("^[A-Za-z0-9_.-]+$"))
+        and (.build_input_digest | type == "string" and test("^[0-9a-f]{64}$")))
+      then unique else error("malformed") end' "${same_run_inputs_file}")"; then
+    echo "a keyed row needs the same-run input record its downloader wrote (RELEASE_CANDIDATE_SAME_RUN_INPUTS)" >&2
+    exit 1
+  fi
+fi
 bundle_root="$(realpath "${RELEASE_ARTIFACT_DIRECTORY}")"
 entries_name="release-catalog-entries.${RELEASE_SOURCE_ARTIFACT_NAME}.json"
 entries_path="${bundle_root}/${entries_name}"
@@ -267,17 +290,51 @@ else
   }
 fi
 
+# Retention selects prior resolved bytes using declared per-variant recipe
+# inputs. Derive the descriptor after verifying the frozen train and the
+# complete input record supplied by the dependency setup action above.
+image_build_inputs_path=""
+image_resolution='null'
+image_catalog_kind=""
+if [[ "${repository_name}" == "ci-imgs" ]]; then
+  # One per-arch image (with its recipe descriptor) or one multi-arch index of two images the train describes,
+  # which has no recipe of its own; anything else stops here.
+  image_catalog_kind="$(python3 "${script_directory}/../release-candidate-dependencies/image_build_inputs.py" \
+    --catalog "${entries_path}" --print-kind)"
+fi
+if [[ "${image_catalog_kind}" == image ]] && jq -e 'has("candidate_image_policy")' "${train_path}" >/dev/null; then
+  image_build_inputs_path="${validation_directory}/image-build-inputs.json"
+  python3 "${script_directory}/../release-candidate-dependencies/image_build_inputs.py" \
+    --train "${train_path}" --catalog "${entries_path}" --output "${image_build_inputs_path}"
+  candidate_build_inputs="$(jq -cS --slurpfile image "${image_build_inputs_path}" \
+    '. + {image_build_inputs: $image[0]}' <<<"${candidate_build_inputs}")"
+  # A rebuilt image can resolve different bytes with identical recipe inputs.
+  # Bind the output namespace to this execution and keep the recipe identity
+  # stable for reuse discovery and BuildKit caching.
+  resolution_policy=run-bound-rebuild
+  if jq -e '.candidate_image_policy.mode == "refresh"' "${train_path}" >/dev/null; then
+    resolution_policy=explicit-refresh
+  fi
+  image_resolution="$(jq -cnS --arg policy "${resolution_policy}" --arg train_sha256 "${RELEASE_CANDIDATE_TRAIN_SHA256}" \
+    --arg run_id "${GITHUB_RUN_ID:-}" --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
+    '{schema_version:1,policy:$policy,train_sha256:$train_sha256,
+      run_id:$run_id,run_attempt:$run_attempt}')"
+fi
 
 # Package builds are not bit-for-bit reproducible either: the same frozen
 # inputs can produce different bytes on another execution, so a rebuild must
 # never collide with an earlier execution's immutable objects. Bind every
-# fresh build's output namespace to this execution. Reuse discovery compares build-record inputs rather than this digest,
+# fresh build's output namespace to this execution, as rebuilt CI images are
+# above. Reuse discovery compares build-record inputs rather than this digest,
 # so it still finds compatible earlier builds. An identical retry of the same
 # attempt keeps the same namespace and stays idempotent.
-output_resolution="$(jq -cnS --arg train_sha256 "${RELEASE_CANDIDATE_TRAIN_SHA256}" \
+output_resolution='null'
+if [[ "${image_resolution}" == 'null' ]]; then
+  output_resolution="$(jq -cnS --arg train_sha256 "${RELEASE_CANDIDATE_TRAIN_SHA256}" \
     --arg run_id "${GITHUB_RUN_ID:-}" --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
     '{schema_version:1,policy:"run-bound-rebuild",train_sha256:$train_sha256,
       run_id:$run_id,run_attempt:$run_attempt}')"
+fi
 
 build_record_path="$(mktemp)"
 jq -cS --argjson upstream_dependencies "${upstream_dependencies}" \
@@ -285,6 +342,7 @@ jq -cS --argjson upstream_dependencies "${upstream_dependencies}" \
   --argjson build_implementation_revisions "${build_implementation_revisions}" \
   --argjson build_implementation_repositories "${build_implementation_repositories}" \
   --argjson candidate_build_inputs "${candidate_build_inputs}" \
+  --argjson image_resolution "${image_resolution}" \
   --arg build_datetime "${RAPIDS_DATETIME_STRING:-}" '
   {
     schema_version: 5,
@@ -303,7 +361,8 @@ jq -cS --argjson upstream_dependencies "${upstream_dependencies}" \
           package: (.package | {ecosystem, name, version, platform} + (if has("build") then {build: .build} else {} end))
         }
     ] | sort_by(.release_catalog_key, .package.ecosystem, .package.name, .package.version, .package.platform)
-  } + {output_resolution:$output_resolution}
+  } + if $image_resolution == null then {} else {image_resolution:$image_resolution} end
+    + if $output_resolution == null then {} else {output_resolution:$output_resolution} end
 ' "${entries_path}" >"${build_record_path}"
 build_input_digest="$(sha256sum "${build_record_path}" | awk '{print $1}')"
 attempt_id="${GITHUB_RUN_ID:-}.${GITHUB_RUN_ATTEMPT:-}"
@@ -461,7 +520,69 @@ upload_reference() {
 
 upload_reference
 
+# Discovery pointers are append-only hints, written only after all referenced
+# content and execution evidence are committed. Readers still verify the prior
+# train, execution and every authoritative object before adopting the result.
+if [[ -n "${image_build_inputs_path}" ]]; then
+  image_inputs_sha256="$(jq -cSj . "${image_build_inputs_path}" | sha256sum | awk '{print $1}')"
+  image_reuse_index="${validation_directory}/image-reuse-index.json"
+  jq -cnS \
+    --slurpfile image "${image_build_inputs_path}" \
+    --slurpfile reference "${reference_path}" \
+    --arg descriptor_sha256 "${image_inputs_sha256}" \
+    --arg record_sha256 "${build_input_digest}" \
+    --arg index_sha256 "$(sha256sum "${artifact_index_path}" | awk '{print $1}')" \
+    --arg catalog_sha256 "$(sha256sum "${entries_path}" | awk '{print $1}')" \
+    '{schema_version: 1, image_build_inputs_sha256: $descriptor_sha256,
+      image_build_inputs: $image[0], reference: $reference[0],
+      build_record_sha256: $record_sha256, artifact_index_sha256: $index_sha256,
+      catalog_sha256: $catalog_sha256}' >"${image_reuse_index}"
+  upload_immutable "${image_reuse_index}" \
+    "${RELEASE_CANDIDATE_CONTENT_PREFIX}/${repository_name}/reuse-index/${image_inputs_sha256}/${build_input_digest}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+fi
 
+# File the row under the reuse key dependency setup computed for it, so a later
+# run can find this exact artifact for a row with the same inputs. The pointer
+# carries the key's own record and the digests a reuse check re-verifies; it is
+# a hint, never authority. Rows without a key (no digest-pinned image) are not
+# indexed.
+if [[ -n "${row_reuse_key}" ]]; then
+  row_reuse_index="${validation_directory}/row-reuse-index.json"
+  jq -cnS \
+    --slurpfile key_record "${row_reuse_key_file}" \
+    --slurpfile reference "${reference_path}" \
+    --arg row_reuse_key "${row_reuse_key}" \
+    --arg record_sha256 "${build_input_digest}" \
+    --arg index_sha256 "$(sha256sum "${artifact_index_path}" | awk '{print $1}')" \
+    --arg catalog_sha256 "$(sha256sum "${entries_path}" | awk '{print $1}')" \
+    --argjson same_run_inputs "${same_run_inputs_json}" \
+    '{schema_version: 1, row_reuse_key: $row_reuse_key, key_record: $key_record[0], reference: $reference[0],
+      build_record_sha256: $record_sha256, artifact_index_sha256: $index_sha256, catalog_sha256: $catalog_sha256,
+      same_run_inputs: $same_run_inputs}' \
+    >"${row_reuse_index}"
+  upload_immutable "${row_reuse_index}" \
+    "${RELEASE_CANDIDATE_CONTENT_PREFIX}/${repository_name}/row-reuse-index/${row_reuse_key}/${RELEASE_SOURCE_ARTIFACT_NAME}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+  # Also file the key record under the row itself (what names it, not what it was
+  # built from), so the reuse plan can say which input changed when a later run
+  # of the row misses: the index above is looked up by the whole key and can't.
+  # reuse_plan.py's ROW_DIGEST_JQ is this exact filter.
+  row_digest="$(jq -cSj '{producer: .producer.repository, row: .row, entrypoint: .build.entrypoint}' \
+    "${row_reuse_key_file}" | sha256sum | awk '{print $1}')"
+  row_reuse_history="${validation_directory}/row-reuse-history.json"
+  jq -cnS \
+    --slurpfile key_record "${row_reuse_key_file}" \
+    --arg row_reuse_key "${row_reuse_key}" \
+    --arg train_sha256 "${RELEASE_CANDIDATE_TRAIN_SHA256}" \
+    --arg run_id "${GITHUB_RUN_ID}" \
+    --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+    '{schema_version: 1, row_reuse_key: $row_reuse_key, key_record: $key_record[0], train_sha256: $train_sha256,
+      run_id: $run_id, run_attempt: $run_attempt}' \
+    >"${row_reuse_history}"
+  upload_immutable "${row_reuse_history}" \
+    "${RELEASE_CANDIDATE_CONTENT_PREFIX}/${repository_name}/row-reuse-history/${row_digest}/${RELEASE_SOURCE_ARTIFACT_NAME}/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+else
+  echo "No row reuse key for ${RELEASE_SOURCE_ARTIFACT_NAME}; it is not indexed for reuse."
+fi
 
 # Log the references rather than writing a step summary: a release run has one
 # upload per matrix row, and a summary block for each floods the run page.

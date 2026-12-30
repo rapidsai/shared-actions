@@ -129,3 +129,11 @@ def test_an_index_never_gets_an_image_descriptor(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no image descriptor"):
         MODULE.main()
     assert not output.exists()
+
+
+def test_the_upload_asks_for_the_kind_before_any_descriptor():
+    upload = (ROOT / "release-catalog/upload-candidate-s3.sh").read_text()
+    kind = upload.index("--print-kind")
+    descriptor = upload.index('--train "${train_path}" --catalog "${entries_path}" --output')
+    assert kind < descriptor
+    assert 'if [[ "${image_catalog_kind}" == image ]]' in upload

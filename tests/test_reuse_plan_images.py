@@ -27,7 +27,6 @@ from test_reuse_plan import (  # noqa: E402
     RUN,
     TRAIN,
     changed,
-    cli_arguments,
     current_record,
     earlier_run,
     get,
@@ -43,12 +42,6 @@ IMAGE_JOB_ID = "ci-imgs--candidate-images"
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     return make_store(tmp_path, monkeypatch)
-
-
-@pytest.fixture
-def cli_store(monkeypatch):
-    # The plan runs on boto3 (s3_boto.py); here it runs on the fake AWS CLI store.
-    monkeypatch.setattr(reuse_plan, "Boto3S3", S3)
 
 
 def image_rows(*arches):
@@ -366,23 +359,75 @@ def test_a_malformed_image_job_stops_the_plan(store, tmp_path, jobs, message):
         plan(tmp_path, {"schema_version": 1, "jobs": jobs})
 
 
-def test_cli_writes_the_image_map(store, tmp_path, cli_store):
-    for row in IMAGE_JOB["matrix"]["include"]:
-        index_image(store, tmp_path, row)
-    output, summary = tmp_path / "github-output", tmp_path / "summary.md"
-    assert reuse_plan.main(cli_arguments(tmp_path, MANIFEST, {}, output, summary)) == 0
-    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert json.loads(outputs["image-map"]) == IMAGES
-    assert IMAGE_JOB_ID in json.loads(outputs["reused-jobs"])
-    (image_line,) = [line for line in summary.read_text().splitlines() if "| ci-imgs--candidate-images |" in line]
-    assert "image ci-conda · CUDA 13.4.3 · Python 3.12 · arch amd64" in image_line
-    run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
-    assert image_line.endswith(f"| reused from {run_link} |")
-
-
 def test_the_action_outputs_the_image_map_and_defaults_to_an_empty_given_map():
     import yaml
 
     action = yaml.safe_load((Path(__file__).parents[1] / "candidate-reuse-plan" / "action.yml").read_text())
     assert action["outputs"]["image-map"]["value"] == "${{ steps.plan.outputs.image-map }}"
     assert action["inputs"]["image-map"]["default"] == "{}"
+
+
+def test_a_train_plan_applied_in_the_run_rebinds_the_images_and_gives_the_run_plans_image_map(store, tmp_path):
+    # plans/per-row-reuse.md, 4c: the image wave planned with the train, re-checked and bound in the run.
+    for row in IMAGE_JOB["matrix"]["include"]:
+        index_image(store, tmp_path, row)
+    earlier_run(store, tmp_path)
+    (tmp_path / "train-work").mkdir()
+    (tmp_path / "apply-work").mkdir()
+    record, _, _ = reuse_plan.plan_train(
+        S3("candidate-store"),
+        MANIFEST,
+        train_sha256=CURRENT,
+        planning_run_id="900",
+        planning_run_attempt="1",
+        workspace=tmp_path / "train-work",
+    )
+    assert [row["hit"]["image"] for row in record["rows"] if row["wave"] == 0] == [
+        IMAGES[reuse_plan.image_key(row)] for row in IMAGE_JOB["matrix"]["include"]
+    ]
+    assert not list(store.rglob("reuse-bindings"))
+
+    matrices, reused, _, image_map, _ = reuse_plan.apply_plan(
+        S3("candidate-store"),
+        MANIFEST,
+        train_sha256=CURRENT,
+        run_id=RUN,
+        run_attempt="1",
+        workspace=tmp_path / "apply-work",
+    )
+
+    assert matrices == {}
+    assert reused == [IMAGE_JOB_ID, "rapids-logger--conda-cpp-build", "kvikio--cpp-build"]
+    assert image_map == IMAGES
+    assert get(store, f"train-state/{CURRENT}/ci-imgs/reuse-bindings/{RUN}/ci-images-amd64.json")
+
+
+def test_a_planned_image_whose_record_now_names_another_image_stops_the_run(store, tmp_path):
+    for row in IMAGE_JOB["matrix"]["include"]:
+        index_image(store, tmp_path, row)
+    earlier_run(store, tmp_path)
+    (tmp_path / "train-work").mkdir()
+    (tmp_path / "apply-work").mkdir()
+    reuse_plan.plan_train(
+        S3("candidate-store"),
+        MANIFEST,
+        train_sha256=CURRENT,
+        planning_run_id="900",
+        planning_run_attempt="1",
+        workspace=tmp_path / "train-work",
+    )
+    plan_key = f"train-state/{CURRENT}/reuse-plans/900-1.json"
+    recorded = get(store, plan_key)
+    recorded["rows"][0]["hit"]["image"] = "ghcr.io/rapidsai/release-candidates/ci-conda@sha256:" + "0" * 64
+    put(store, plan_key, json.dumps(recorded).encode())
+
+    with pytest.raises(reuse_plan.PlanError, match="its image record names"):
+        reuse_plan.apply_plan(
+            S3("candidate-store"),
+            MANIFEST,
+            train_sha256=CURRENT,
+            run_id=RUN,
+            run_attempt="1",
+            workspace=tmp_path / "apply-work",
+        )
+    assert not (store / f"train-state/{CURRENT}/ci-imgs/reuse-bindings/{RUN}/ci-images-amd64.json").exists()

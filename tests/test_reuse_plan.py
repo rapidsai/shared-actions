@@ -557,23 +557,6 @@ def cli_store(monkeypatch):
     monkeypatch.setattr(reuse_plan, "Boto3S3", S3)
 
 
-def test_cli_writes_the_outputs_and_the_summary(store, tmp_path, cli_store, capsys):
-    earlier_run(store, tmp_path, skip_logger_arch="amd64")
-    output, summary = tmp_path / "github-output", tmp_path / "summary.md"
-    assert reuse_plan.main(cli_arguments(tmp_path, MANIFEST, IMAGES, output, summary)) == 0
-    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert json.loads(outputs["reused-jobs"]) == []
-    assert json.loads(outputs["matrices"])["rapids-logger--conda-cpp-build"] == {"include": rows("amd64")}
-    table = summary.read_text()
-    # A run is a link to that run attempt, not a bare number.
-    run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
-    row = "| rapids-logger--conda-cpp-build | 1 | CUDA 13.4.3 · Python 3.12 · arch"
-    assert f"{row} arm64 | reused from {run_link} |" in table
-    assert f"{row} amd64 | build |" in table
-    assert "| no earlier build of this row |" in table
-    assert "reuse key" in capsys.readouterr().out
-
-
 def test_cli_fails_closed_on_a_bad_plan(store, tmp_path, cli_store):
     output = tmp_path / "github-output"
     arguments = cli_arguments(tmp_path, {"schema_version": 1, "jobs": []}, {}, output, tmp_path / "summary.md")
@@ -616,6 +599,63 @@ def test_the_action_passes_inputs_through_the_environment_and_pins_its_dependenc
     assert "--hash=sha256:" in requirements
     assert action["outputs"]["matrices"]["value"] == "${{ steps.plan.outputs.matrices }}"
     assert action["outputs"]["reused-jobs"]["value"] == "${{ steps.plan.outputs.reused-jobs }}"
+
+
+def test_the_action_step_runs_the_plan_with_every_input(tmp_path):
+    import yaml
+
+    step = next(step for step in yaml.safe_load(ACTION.read_text())["runs"]["steps"] if step.get("id") == "plan")
+    recorded = tmp_path / "argv.json"
+    interpreter = tmp_path / "python"
+    interpreter.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$@\" > {recorded}\n"
+        'manifest="$(sed -n "/^--manifest$/{n;p;}" ' + str(recorded) + ')"\n'
+        f'cp "$manifest" {tmp_path}/manifest-seen.json\n'
+    )
+    interpreter.chmod(0o755)
+    environment = {
+        "PATH": os.environ["PATH"],
+        "ACTION_PATH": str(ACTION.parent),
+        "MODE": "run",
+        "MANIFEST": json.dumps(MANIFEST),
+        "MANIFEST_FILE": "",
+        "IMAGE_MAP": json.dumps(IMAGES),
+        "TRAIN_SHA256": CURRENT,
+        "BUCKET": "candidate-store",
+        "TRAIN_PREFIX": "train-state",
+        "CONTENT_PREFIX": "artifacts",
+        "GITHUB_RUN_ID": RUN,
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "REUSE_PLAN_PYTHON": str(interpreter),
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_REPOSITORY": "rapidsai/release-tracking",
+    }
+    result = subprocess.run(
+        ["/bin/bash", "-c", step["run"]], env=environment, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    argv = recorded.read_text().splitlines()
+    assert argv[0] == "-u" and argv[1].endswith("/release-candidate-dependencies/reuse_plan.py")
+    flags = dict(zip(argv[2::2], argv[3::2], strict=True))
+    assert flags | {"--manifest": None} == {
+        "--mode": "run",
+        "--manifest": None,
+        "--image-map": json.dumps(IMAGES),
+        "--train-sha256": CURRENT,
+        "--run-id": RUN,
+        "--run-attempt": "1",
+        "--bucket": "candidate-store",
+        "--train-prefix": "train-state",
+        "--content-prefix": "artifacts",
+        "--github-output": str(tmp_path / "github-output"),
+        "--summary": str(tmp_path / "summary.md"),
+        "--server-url": "https://github.com",
+        "--repository": "rapidsai/release-tracking",
+    }
+    assert json.loads((tmp_path / "manifest-seen.json").read_text()) == MANIFEST
 
 
 class BarrierS3(S3):

@@ -72,6 +72,27 @@ def test_rows_building_for_one_change_share_one_reason_line():
     ]
 
 
+def test_a_jobs_rows_are_written_as_one_matrix_per_outcome():
+    outcomes = [
+        ("cudf--conda-cpp-build", f"{cuda}, 3.12, {arch}", "builds: no earlier build of this row")
+        for cuda in ("12.9.2", "13.4.3")
+        for arch in ("amd64", "arm64")
+    ] + [
+        ("rmm--wheel-build", "13.4.3, 3.13, amd64", "reused from run 400.1"),
+        ("rmm--wheel-build", "13.4.3, 3.14, amd64", "reused from run 400.1"),
+        ("rmm--wheel-build", "13.4.3, 3.13, arm64", "builds: no earlier build of this row"),
+    ]
+    text = summary(outcomes, note="Planned by Create/Update Train run 7.1.")
+    assert "<summary>Rows by job and outcome (7 rows, 3 lines)</summary>" in text
+    assert "Planned by Create/Update Train run 7.1." in text
+    link = f"[run 400.1]({RUNS}/400/attempts/1)"
+    assert table(text, "| Job | Rows | Matrix | Outcome |") == [
+        "| cudf--conda-cpp-build | 4 | CUDA 12.9.2, 13.4.3 · Python 3.12 · arch amd64, arm64 | build |",
+        "| rmm--wheel-build | 1 | CUDA 13.4.3 · Python 3.13 · arch arm64 | build |",
+        f"| rmm--wheel-build | 2 | CUDA 13.4.3 · Python 3.13, 3.14 · arch amd64 | reused from {link} |",
+    ]
+
+
 def test_rows_that_are_not_a_full_matrix_are_split_until_each_line_is_one():
     outcomes = [
         ("cuml--conda-python-build", label, "builds: no earlier build of this row")

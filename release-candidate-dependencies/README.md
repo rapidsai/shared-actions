@@ -113,6 +113,18 @@ newest completed build is the comparison and both runs are named. A row whose
 CI image or upstream row builds in this run names its own changes first, then
 that image or row, comparing without the inputs it can't know yet.
 
+The same decision can be made when the train is planned, before its release
+run (`reuse_plan.py --mode train`, run by Create/Update Train at the train's
+shared-actions commit). It writes nothing but the plan:
+`<train prefix>/<train>/reuse-plans/<planning run>-<attempt>.json`, each row's
+decision with, for a hit, its key, key record, earlier run and references. The
+release run then uses the action with `mode: apply`: it takes the train's
+newest plan, requires it to be for exactly the release file's manifest, and
+re-checks every hit against the store (completion record, checksums, object
+versions, same-run inputs against this run's bindings, wave by wave) before
+binding it. Keys are not computed again. A hit that no longer holds stops the
+run; Create/Update Train plans again.
+
 CMake never downloads rapids-cmake in a candidate build. Create/Update Train runs
 `stage-rapids-cmake.sh` once per train: it fetches the train's pinned commit with
 git (retried), checks it, and stores a reproducible tarball at

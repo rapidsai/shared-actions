@@ -8,6 +8,10 @@
 set -euo pipefail
 
 script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The helper is adjacent to this script but its absolute action path is dynamic.
+# shellcheck disable=SC1091
+source "${script_directory}/platform.sh"
+
 require_value() {
   local name="$1"
   local value="$2"
@@ -131,7 +135,10 @@ require_expected_revision() {
 }
 
 root="s3://${RELEASE_CANDIDATE_BUCKET}/${RELEASE_CANDIDATE_TRAIN_PREFIX}/${RELEASE_CANDIDATE_TRAIN_SHA256}"
+cuda_major="${RELEASE_CANDIDATE_CUDA_VERSION%%.*}"
+wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
 workspace="${RUNNER_TEMP}/release-candidate-dependencies"
+channel="${workspace}/conda-channel"
 wheelhouse="${workspace}/wheelhouse"
 # PIP_FIND_LINKS separates locations with whitespace and UV_FIND_LINKS with commas.
 if [[ "${wheelhouse}" =~ [,[:space:]] ]]; then
@@ -141,6 +148,9 @@ fi
 tools="${workspace}/tools"
 manifests="${workspace}/catalog-manifests"
 mkdir -p "${wheelhouse}" "${tools}" "${manifests}"
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
+  mkdir -p "${channel}"/{linux-64,linux-aarch64,noarch}
+fi
 
 # The train is the authorization boundary.  A missing record means the
 # coordinator did not stage this candidate correctly; guessing from S3 paths
@@ -279,7 +289,170 @@ if [[ -n "${SKBUILD_CMAKE_DEFINE:-}" ]]; then
   skbuild_cmake_define="${SKBUILD_CMAKE_DEFINE};${skbuild_cmake_define}"
 fi
 
+# Schema-2 trains keep generated input evidence in compact, checksum-addressed
+# receipts. Download those before resolving this job's lock packages. Older
+# trains retain the inline fields during the migration period.
+if ! jq -e '.input_receipts | type == "object"' "${workspace}/release-train.json" >/dev/null; then
+  echo "release train must contain checksum-addressed input receipts; regenerate the train" >&2
+  exit 1
+fi
+for receipt_name in locks variants; do
+  receipt_path="$(jq -r --arg name "${receipt_name}" '.input_receipts[$name].path // empty' "${workspace}/release-train.json")"
+  receipt_sha256="$(jq -r --arg name "${receipt_name}" '.input_receipts[$name].sha256 // empty' "${workspace}/release-train.json")"
+  if [[ -z "${receipt_path}" || "${receipt_path}" == /* || "${receipt_path}" == *".."* || ! "${receipt_sha256}" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "release train contains an unsafe ${receipt_name} receipt reference" >&2
+    exit 1
+  fi
+  receipt_file="${workspace}/${receipt_name}-receipt.json"
+  aws s3 cp --no-progress "${root}/inputs/${receipt_path}" "${receipt_file}"
+  if [[ "$(sha256sum "${receipt_file}" | awk '{print $1}')" != "${receipt_sha256}" ]]; then
+    echo "stored ${receipt_name} receipt does not match the release train" >&2
+    exit 1
+  fi
+done
+lock_source="${workspace}/locks-receipt.json"
+variant_source="${workspace}/variants-receipt.json"
+candidate_build_inputs="${workspace}/candidate-build-inputs.json"
+
+# Wheel rows, and Maven rows that carry a Python version, get the train's wheel lock as their constraints.
+wheel_constraint="$(bash "${script_directory}/wheel-constraint.sh" \
+  "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+  "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
+  "${lock_source}" \
+  "${wheel_platform}" \
+  "${cuda_major}" \
+  "${root}" \
+  "${workspace}/wheel-constraints.txt")"
+# The scheduler binds each repository to one exact GitHub run.  Candidate
+# references are append-only across retries, so consuming that binding avoids
+# accidentally mixing a prior failed attempt into this build's dependencies.
+scheduler_state="${workspace}/scheduler-state.json"
+if ! aws s3 cp --no-progress "${root}/scheduler-state.json" "${scheduler_state}" 2>/dev/null; then
+  printf '{"workflow_runs":{}}\n' >"${scheduler_state}"
+fi
+
+# Train records are metadata, not package payloads. Each one names canonical
+# reusable release bytes plus an attempt-specific catalog/provenance envelope.
+# Resolve its bundle descriptors before downloading only the catalog envelopes
+# needed to choose build dependencies.
+aws s3 cp --no-progress "${root}/" "${manifests}" --recursive --exclude '*' --include '*/bundle-reference.*.json'
+# Rows of this run that reused an earlier run's output say so here; see
+# reference-binding.sh for what such a binding must match to count.
+reuse_bindings="${workspace}/reuse-bindings"
+aws s3 cp --no-progress "${root}/" "${reuse_bindings}" --recursive --exclude '*' \
+  --include "*/reuse-bindings/${GITHUB_RUN_ID:?current GitHub run ID is required}/*.json"
+# train_references.py keeps the references of the repositories this row may install from, decides each with
+# reference-binding.sh, keeps the newest bound attempt of each artifact, and fetches their catalogs in parallel
+# (26.12 release run 46094059402 spent about 150 s here fetching every repository's catalogs one at a time).
+SCHEDULER_STATE="${scheduler_state}" REUSE_BINDINGS="${reuse_bindings}" \
+  python3 "${script_directory}/train_references.py" \
+  --references "${manifests}" \
+  --train "${workspace}/release-train.json" \
+  --target-unit "${candidate_unit_id}" \
+  --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+  --output "${workspace}/catalog-records.json"
+
+target_unit="${candidate_unit_id}"
+selected="${workspace}/selected-artifacts.json"
+upstream_inputs="${workspace}/upstream-inputs.json"
+candidate_source_inputs="${workspace}/candidate-source-inputs.json"
+bash "${script_directory}/write-source-inputs.sh" \
+  --train "${workspace}/release-train.json" \
+  --output "${candidate_source_inputs}" \
+  --target-unit "${target_unit}"
+# row_key_inputs.py is shared with the reuse plan, which computes the same build
+# inputs for rows before they start. The receipt digests it takes from the train
+# are the ones verified against the downloaded receipts above.
+python3 "${script_directory}/row_key_inputs.py" build-inputs \
+  --train "${workspace}/release-train.json" \
+  --source-inputs "${candidate_source_inputs}" >"${candidate_build_inputs}"
+
+# The packages this row installs: its family, platform, CUDA major, Python and
+# architecture. upstream_selection.py is shared with the reuse plan, so both
+# compute the row's reuse key from the same packages (plans/per-row-reuse.md, 4b).
+python3 "${script_directory}/upstream_selection.py" \
+  --train "${workspace}/release-train.json" \
+  --records "${workspace}/catalog-records.json" \
+  --target-unit "${target_unit}" \
+  --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+  --arch "${RELEASE_CANDIDATE_ARCH}" \
+  --cuda-major "${cuda_major}" \
+  --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
+  >"${selected}"
+
+if [[ "$(jq 'length' "${selected}")" -eq 0 ]]; then
+  # A root node has no upstream candidate packages. Its own C++/Python
+  # intermediate artifacts are still served by the exact-name wrapper below.
+  echo "no upstream candidate package dependencies declared for ${target_unit}"
+fi
+
+# Canonical candidate storage preserves the producer's bundle-relative layout
+# without tying dependency retrieval to a GitHub run attempt. The helper checks
+# every location first, then fetches several packages at a time, and places each
+# only once its bytes match the catalog sha256.
+if jq -e 'any(.[]; (.path | endswith(".tar.gz")) and .package.ecosystem == "maven")' "${selected}" >/dev/null; then
+  maven_repository="${workspace}/maven-repository"
+fi
+python3 "${script_directory}/download_upstream.py" \
+  --selected "${selected}" \
+  --bucket "${RELEASE_CANDIDATE_BUCKET}" \
+  --channel "${channel}" \
+  --wheelhouse "${wheelhouse}" \
+  --workspace "${workspace}" \
+  --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+  --prepare-conda-channel "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" \
+  ${maven_repository:+--maven-repository "${maven_repository}"}
+
+# The uploader uses this lock as part of the repository build-input digest. It
+# records only the exact upstream package bytes materialized for this matrix
+# (every selected package was downloaded and verified above), never their GitHub
+# execution IDs. row_key_inputs.py gives it the same canonical order the reuse
+# plan uses.
+python3 "${script_directory}/row_key_inputs.py" upstream --selected "${selected}" >"${upstream_inputs}"
+
+index_candidate_conda_channel() {
+  bash "${script_directory}/index-conda-channel.sh" "${channel}"
+}
+
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
+  index_candidate_conda_channel
+fi
+
+original_download="$(command -v rapids-download-from-github || true)"
 original_cmake="$(command -v cmake || true)"
+if [[ -z "${original_download}" ]]; then
+  echo "RAPIDS gha-tools must be installed before candidate dependency setup" >&2
+  exit 1
+fi
+# Apply the checksum-bound system pin policy to this disposable checkout before
+# product scripts build or resolve dependencies. Legacy receipts are a no-op.
+candidate_checkout="$(git rev-parse --show-toplevel)"
+python3 "${script_directory}/apply_dependency_pins.py" \
+  --receipt "${variant_source}" \
+  --checkout "${candidate_checkout}"
+
+# Repository build scripts already name their same-run intermediate artifact.
+# Preserve that interface, but resolve only that exact bundle from candidate S3.
+# Capture the family decision now: the generated helper runs later and should
+# not need a Conda-only setup variable in a wheel job. The downloader records
+# each same-run artifact it hands the build; the upload files that list with
+# the row's reuse index entry, and a later reuse check compares it.
+same_run_inputs="${workspace}/same-run-inputs.jsonl"
+: >"${same_run_inputs}"
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf 'same_run_inputs=%q\n' "${same_run_inputs}"
+  printf 'prepare_conda_channel=%q\n' "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}"
+  printf 'producer_repository=%q\n' "${producer_repository}"
+  printf 'producer_sha=%q\n' "${producer_sha}"
+  printf 'helper_directory=%q\n' "${tools}/candidate-helpers"
+  tail -n +2 "${script_directory}/download-from-candidate.sh"
+} >"${tools}/rapids-download-from-github"
+chmod +x "${tools}/rapids-download-from-github"
+# The downloader runs later, outside this action; give it the reference checks.
+mkdir -p "${tools}/candidate-helpers"
+cp "${script_directory}/reference-binding.sh" "${script_directory}/catalog-bundle-key.sh" "${tools}/candidate-helpers/"
+
 # Not every release unit uses CMake.  When it does, shadow `cmake` so the
 # repository's existing RAPIDS.cmake bootstrap receives the train-locked
 # revision.  Pure-Python jobs remain independent of a CMake installation.
@@ -288,6 +461,12 @@ if [[ -n "${original_cmake}" ]]; then
   chmod +x "${tools}/cmake"
 fi
 
+# rapids-pip-retry runs this instead of `python -m pip`; it drops PIP_BUILD_CONSTRAINT where pip refuses it.
+cp "${script_directory}/pip.sh" "${tools}/candidate-pip"
+chmod +x "${tools}/candidate-pip"
+
+printf 'RELEASE_CANDIDATE_DEPENDENCY_MANIFESTS=%s\n' "${manifests}" >>"${GITHUB_ENV}"
+
 {
   printf 'RELEASE_CANDIDATE_BUCKET=%s\n' "${RELEASE_CANDIDATE_BUCKET}"
   printf 'RELEASE_CANDIDATE_TRAIN_PREFIX=%s\n' "${RELEASE_CANDIDATE_TRAIN_PREFIX}"
@@ -295,6 +474,9 @@ fi
   printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REVISIONS=%s\n' "${build_implementation_revisions}"
   printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES=%s\n' "${build_implementation_repositories}"
   printf 'RELEASE_CANDIDATE_GHA_TOOLS_REVISION=%s\n' "${actual_gha_tools_revision}"
+  printf 'RELEASE_CANDIDATE_UPSTREAM_INPUTS=%s\n' "${upstream_inputs}"
+  printf 'RELEASE_CANDIDATE_BUILD_INPUTS=%s\n' "${candidate_build_inputs}"
+  printf 'RELEASE_CANDIDATE_SOURCE_INPUTS=%s\n' "${candidate_source_inputs}"
   printf 'RELEASE_CANDIDATE_SOURCE_MANIFEST=%s\n' "${source_manifest}"
   printf 'RAPIDS_RELEASE_CANDIDATE_TRAIN_FILE=%s\n' "${workspace}/release-train.json"
   unit_versions="$(jq -ceS '
@@ -316,6 +498,14 @@ fi
   printf 'RAPIDS_RELEASE_CANDIDATE_UNIT_VERSIONS=%s\n' "${unit_versions}"
   printf 'RAPIDS_RELEASE_CANDIDATE_VERSION=%s\n' "${candidate_release_version}"
   printf 'RAPIDS_RELEASE_CANDIDATE_UNIT_VERSION=%s\n' "${candidate_unit_version}"
+  if [[ -n "${maven_repository:-}" ]]; then
+    printf 'MAVEN_LOCAL_REPO=%s\n' "${maven_repository}"
+    maven_opts="${MAVEN_OPTS:-}"
+    if [[ -n "${maven_opts}" ]]; then
+      maven_opts+=" "
+    fi
+    printf 'MAVEN_OPTS=%s-Dmaven.repo.local=%s\n' "${maven_opts}" "${maven_repository}"
+  fi
   printf 'RAPIDS_RELEASE_CANDIDATE_SCCACHE=%s\n' "${candidate_sccache}"
   # Rattler installs CMake in its isolated prefixes, so this train value must
   # be available to the recipe patcher even when CMake is absent from the
@@ -326,6 +516,20 @@ fi
   if [[ -n "${original_cmake}" ]]; then
     printf 'RAPIDS_RELEASE_CANDIDATE_ORIGINAL_CMAKE=%s\n' "${original_cmake}"
   fi
+  if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
+    printf 'RAPIDS_RELEASE_CANDIDATE_CONDA_CHANNEL=%s\n' "${channel}"
+  fi
+  # uv reads neither PIP_CONSTRAINT nor PIP_FIND_LINKS; without these it resolves RAPIDS wheels from its indexes.
+  if [[ -n "${wheel_constraint}" ]]; then
+    printf 'PIP_CONSTRAINT=%s\n' "${wheel_constraint}"
+    # pip takes the build tools of an isolated build from this one only.
+    printf 'PIP_BUILD_CONSTRAINT=%s\n' "${wheel_constraint}"
+    printf 'RAPIDS_PIP_EXE=%s\n' "${tools}/candidate-pip"
+    printf 'UV_CONSTRAINT=%s\n' "${wheel_constraint}"
+  fi
+  printf 'PIP_FIND_LINKS=%s\n' "${wheelhouse}${PIP_FIND_LINKS:+ ${PIP_FIND_LINKS}}"
+  printf 'UV_FIND_LINKS=%s\n' "${wheelhouse}${UV_FIND_LINKS:+,${UV_FIND_LINKS}}"
+  printf 'RELEASE_CANDIDATE_SAME_RUN_INPUTS=%s\n' "${same_run_inputs}"
 } >>"${GITHUB_ENV}"
 printf '%s\n' "${gha_tools_directory}/tools" >>"${GITHUB_PATH}"
 printf '%s\n' "${tools}" >>"${GITHUB_PATH}"

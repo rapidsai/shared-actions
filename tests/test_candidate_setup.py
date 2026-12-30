@@ -10,6 +10,42 @@ import pytest
 _SETUP = Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh"
 
 
+def test_candidate_setup_exports_cache_policy_and_train_input_identity():
+    setup = _SETUP.read_text()
+
+    expected_contracts = (
+        "candidate_build_policy.sccache",
+        # The receipt digests and build policy go into the build inputs through the module the reuse plan shares.
+        'row_key_inputs.py" build-inputs',
+        "RELEASE_CANDIDATE_BUILD_INPUTS",
+        "RAPIDS_RELEASE_CANDIDATE_SCCACHE",
+    )
+    missing = [contract for contract in expected_contracts if contract not in setup]
+    if missing:
+        pytest.fail(f"candidate build-input identity is incomplete: {missing}")
+
+
+def test_candidate_archive_families_use_train_dependencies_and_frozen_sources():
+    setup = _SETUP.read_text()
+
+    expected_contracts = (
+        '"container" ]]; then',
+        "upstream_selection.py",
+        "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}",
+        "write_source_manifest.py",
+        "RAPIDS_RELEASE_CANDIDATE_TRAIN_FILE",
+        "RAPIDS_RELEASE_CANDIDATE_UNIT_VERSIONS",
+        "RELEASE_CANDIDATE_SOURCE_MANIFEST",
+        "RELEASE_CANDIDATE_UNIT_ID",
+        'target_unit="${candidate_unit_id}"',
+        "index-conda-channel.sh",
+        "train declares a Conda dependency but prepare-conda-channel is false",
+    )
+    missing = [contract for contract in expected_contracts if contract not in setup]
+    if missing:
+        pytest.fail(f"candidate archive dependency contract is incomplete: {missing}")
+
+
 def _run_container_setup_without_a_channel(tmp_path, dependencies, prepare_conda_channel="false", extra_env=None):
     import os
 
@@ -153,10 +189,24 @@ def test_candidate_setup_accepts_a_complete_producer_identity(tmp_path):
     assert "release train must lock rapids-cmake" in result.stderr
 
 
+def test_same_run_downloader_is_installed_by_candidate_dependency_setup():
+    setup = _SETUP.read_text()
+    if 'tail -n +2 "${script_directory}/download-from-candidate.sh"' not in setup:
+        pytest.fail("candidate setup does not install the same-run downloader")
+    if "printf 'producer_sha=%q\\n' \"${producer_sha}\"" not in setup:
+        pytest.fail("candidate setup does not embed the producer SHA in the installed downloader")
+
+
 def test_candidate_dependency_action_forwards_the_producer_sha():
     action = (Path(__file__).parents[1] / "release-candidate-dependencies" / "action.yml").read_text()
     if "  producer-sha:" not in action or "RELEASE_CANDIDATE_PRODUCER_SHA: ${{ inputs.producer-sha }}" not in action:
         pytest.fail("candidate dependency action does not forward producer-sha to setup")
+
+
+def test_candidate_wheel_lock_lookup_passes_cuda_major():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "wheel-constraint.sh").read_text()
+    if '--cuda-major "${cuda_major}"' not in setup:
+        pytest.fail("candidate wheel lock lookup must include the exact CUDA major")
 
 
 def test_candidate_setup_fails_closed_when_shared_implementation_revisions_drift():
@@ -191,3 +241,60 @@ def test_direct_candidate_setup_skips_only_reusable_workflow_revision_check():
         pytest.fail("the reusable-workflow source assertion is not guarded by implementation mode")
     if setup.index('"shared-actions"') > setup.index('if [[ "${implementation_mode}" == "reusable" ]]; then'):
         pytest.fail("direct mode must retain exact shared-actions source verification")
+
+
+def test_candidate_setup_selects_upstream_packages_with_the_shared_module():
+    setup = _SETUP.read_text()
+    call = setup.split('python3 "${script_directory}/upstream_selection.py"', maxsplit=1)
+    if len(call) != 2:
+        pytest.fail("candidate setup must select upstream packages with upstream_selection.py")
+    arguments = call[1].split('>"${selected}"', maxsplit=1)[0]
+    for argument in ('--arch "${RELEASE_CANDIDATE_ARCH}"', '--cuda-major "${cuda_major}"', "--python-version"):
+        if argument not in arguments:
+            pytest.fail(f"upstream selection is missing {argument}")
+    # The module already dropped wheels the row can't install; downloads must not filter them a second way.
+    downloader = (Path(__file__).parents[1] / "release-candidate-dependencies" / "download_upstream.py").read_text()
+    if "select_wheel" in downloader:
+        pytest.fail("wheel downloads must not be filtered again outside upstream_selection.py")
+
+
+def test_setup_gives_the_downloader_and_upload_one_same_run_input_record():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    assert ': >"${same_run_inputs}"' in setup
+    assert "printf 'same_run_inputs=%q\\n' \"${same_run_inputs}\"" in setup
+    assert "printf 'RELEASE_CANDIDATE_SAME_RUN_INPUTS=%s\\n' \"${same_run_inputs}\"" in setup
+
+
+def test_candidate_setup_gives_uv_the_wheelhouse_and_constraints():
+    # uv reads neither PIP_FIND_LINKS nor PIP_CONSTRAINT, so cudf's uv-built candidate wheels resolved nightly
+    # libucxx-cu12 instead of the train's wheel (release run 46184996552).
+    setup = _SETUP.read_text()
+
+    expected_contracts = (
+        "printf 'UV_CONSTRAINT=%s\\n' \"${wheel_constraint}\"",
+        "printf 'UV_FIND_LINKS=%s\\n' \"${wheelhouse}${UV_FIND_LINKS:+,${UV_FIND_LINKS}}\"",
+        "candidate wheelhouse path must not contain a comma or whitespace",
+    )
+    missing = [contract for contract in expected_contracts if contract not in setup]
+    if missing:
+        pytest.fail(f"candidate uv inputs are incomplete: {missing}")
+
+
+def test_candidate_setup_constrains_the_build_tools_pip_installs():
+    # pip 26.3.1 does not apply PIP_CONSTRAINT to an isolated build's tools, so dask-cuda's Python 3.12 wheel build took
+    # the rpds-py locked for Python 3.14, which has no 3.12 wheel in the escrow (release run 52553831098).
+    setup = _SETUP.read_text()
+
+    block = setup.split('if [[ -n "${wheel_constraint}" ]]; then\n    printf', 1)[1].split("\n  fi\n", 1)[0]
+    for variable in ("PIP_CONSTRAINT", "PIP_BUILD_CONSTRAINT", "UV_CONSTRAINT"):
+        if f'{variable}=%s\\n\' "${{wheel_constraint}}"' not in block:
+            pytest.fail(f"candidate builds do not set {variable}")
+    if 'RAPIDS_PIP_EXE=%s\\n\' "${tools}/candidate-pip"' not in block:
+        pytest.fail("rapids-pip-retry does not run the wrapper that drops the build constraint pip refuses")
+
+
+def test_candidate_setup_takes_its_constraints_from_the_wheel_constraint_helper():
+    setup = _SETUP.read_text()
+
+    assert 'wheel_constraint="$(bash "${script_directory}/wheel-constraint.sh"' in setup
+    assert 'if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" == "wheel" ]]; then\n  wheel_lock_record=' not in setup

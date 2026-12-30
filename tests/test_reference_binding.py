@@ -11,6 +11,7 @@ import pytest
 
 ROOT = Path(__file__).parents[1]
 _SCRIPT = ROOT / "release-candidate-dependencies" / "reference-binding.sh"
+_SETUP = ROOT / "release-candidate-dependencies" / "setup.sh"
 TRAIN = "a" * 64
 EARLIER = "c" * 64
 DIGEST = "b" * 64
@@ -221,6 +222,17 @@ def test_a_reused_reference_with_a_malformed_run_fails(tmp_path, field):
     reference[field] = "x"
     result = _run(tmp_path, reference, binding=_binding(), completions=[_completion()])
     assert result.returncode != 0
+
+
+def test_candidate_setup_uses_the_binding_helper_and_fetches_this_runs_bindings():
+    setup = _SETUP.read_text()
+    # setup decides each reference through train_references.py, which runs this script for every one it reads.
+    assert 'python3 "${script_directory}/train_references.py"' in setup
+    module = (ROOT / "release-candidate-dependencies" / "train_references.py").read_text()
+    assert '_script("reference-binding.sh"' in module
+    assert '--include "*/reuse-bindings/${GITHUB_RUN_ID:?current GitHub run ID is required}/*.json"' in setup
+    # The downloader runs after setup, outside the action, so setup installs the checks beside it.
+    assert 'cp "${script_directory}/reference-binding.sh" "${script_directory}/catalog-bundle-key.sh"' in setup
 
 
 # A row reused from an earlier run of this same train: the earlier run's original reference is already in this

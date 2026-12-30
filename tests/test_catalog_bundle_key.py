@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 _SCRIPT = Path(__file__).parents[1] / "release-candidate-dependencies" / "catalog-bundle-key.sh"
+_SETUP = Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh"
 TRAIN = "a" * 64
 EARLIER = "c" * 64
 DIGEST = "b" * 64
@@ -93,3 +94,12 @@ def test_a_reused_reference_needs_a_safe_relative_location(tmp_path, directory):
     result = _run(tmp_path, _reused(), directory=directory)
     assert result.returncode != 0
     assert result.stdout == ""
+
+
+def test_candidate_setup_uses_the_shared_bundle_check():
+    setup = _SETUP.read_text()
+    # setup reads its catalogs through train_references.py, which names each one with this script.
+    assert 'python3 "${script_directory}/train_references.py"' in setup
+    module = (_SETUP.parent / "train_references.py").read_text()
+    assert '_script("catalog-bundle-key.sh"' in module
+    assert '"${bundle_key}" != "${train_key_prefix}"/*' not in setup

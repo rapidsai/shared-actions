@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "release-candidate-dependenci
 import download_upstream
 from download_upstream import DownloadError, download_all, plan
 
+_SETUP = Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh"
 _KEY = "artifacts/cudf/" + "1" * 64
 
 
@@ -203,6 +204,17 @@ def test_the_cli_download_logs_one_line_per_file(tmp_path, monkeypatch):
     download_upstream._aws_fetch("s3://candidates/key", tmp_path / "target")
 
     assert calls[0][1:4] == ["s3", "cp", "--no-progress"]
+
+
+def test_setup_downloads_through_the_concurrent_helper():
+    setup = _SETUP.read_text()
+    upstream = setup.split('python3 "${script_directory}/download_upstream.py"', maxsplit=1)
+    assert len(upstream) == 2, "setup must download upstream packages with download_upstream.py"
+    arguments = upstream[1].split("\n\n", maxsplit=1)[0]
+    for argument in ('--selected "${selected}"', '--channel "${channel}"', '--wheelhouse "${wheelhouse}"'):
+        assert argument in arguments
+    assert "verify_download" not in setup
+    assert "while IFS= read -r selection; do" not in setup
 
 
 def _flaky(objects: dict[str, bytes], failures: int):

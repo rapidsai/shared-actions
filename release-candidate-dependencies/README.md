@@ -32,6 +32,31 @@ checked out. Same-run catalogs are then matched against that commit, not the
 run's own `GITHUB_SHA`. The two inputs are supplied together or not at all;
 a run inside the producer repository leaves both empty and uses `GITHUB_SHA`.
 
+A train may reuse another train's outputs, for example CI images from an
+earlier complete run. The reused reference sits in the current train, but its
+catalog bundle stays in the earlier train, beside that run's provenance, and the
+reference records that train in `reuse.source_train_sha256`.
+`catalog-bundle-key.sh` accepts such a bundle only at exactly the reference's own
+`<repository>/<run>.<attempt>/<digest>/` location in that earlier train, and only
+when the current train owns the reference. Every other bundle must sit under the
+current train.
+
+A build row may reuse one artifact from an earlier complete run instead of
+building it. It then writes
+`<repository>/reuse-bindings/<this run>/<artifact>.json` in the current train,
+naming the source run, attempt and build input digest. Dependency setup and the
+same-run downloader (`reference-binding.sh`) consume such a reused reference
+only when:
+
+- that binding names it exactly;
+- the source run left a completion record
+  (`completions/<run>.<attempt>.json`, written by the release file's verify job
+  under the controller role) from the same or a later attempt.
+
+A binding that names a run without such a record fails the build. So does an
+artifact that is both reused and built in one run. References from the
+repository's bound run work as before.
+
 CMake never downloads rapids-cmake in a candidate build. Create/Update Train runs
 `stage-rapids-cmake.sh` once per train: it fetches the train's pinned commit with
 git (retried), checks it, and stores a reproducible tarball at
@@ -41,6 +66,13 @@ git (retried), checks it, and stores a reproducible tarball at
 (the CMake wrapper, recipe scripts, scikit-build defines and the lock packages'
 activation). A release-file row (one with `row-entrypoint`) fails without the
 staged tarball; other rows fall back to GitHub's archive, downloaded with retries.
+
+For `maven`, the action extracts verified tar.gz Maven repository archives into
+`MAVEN_LOCAL_REPO` and appends that path to `MAVEN_OPTS`. For docs and container
+jobs, set `prepare-conda-channel: true` to build a job-local Conda channel from
+the exact selected package files. The action exports its path as
+`RAPIDS_RELEASE_CANDIDATE_CONDA_CHANNEL`; callers should not add public RAPIDS channels
+as fallbacks.
 
 The action also exposes immutable planning metadata for callers that need to
 materialize a train-owned source in a container:

@@ -21,6 +21,8 @@ import train_references
 
 TRAIN_SHA = "a" * 64
 RUN = "500"
+ROOT = Path(__file__).parents[1]
+SETUP = ROOT / "release-candidate-dependencies" / "setup.sh"
 
 
 def unit(unit_id, repository, *dependencies):
@@ -180,3 +182,14 @@ def test_cli_fails_when_the_rows_family_dependencies_left_no_catalog(tmp_path, e
     # A row with no dependency of its family needs no catalog.
     assert train_references.main([*arguments, "--target-unit", "conda:rapids-logger", "--family", "conda"]) == 0
     assert json.loads(output.read_text()) == []
+
+
+def test_setup_reads_its_catalogs_through_train_references():
+    setup = SETUP.read_text()
+    assert 'python3 "${script_directory}/train_references.py"' in setup
+    assert '--target-unit "${candidate_unit_id}"' in setup
+    assert '--family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}"' in setup
+    # Every catalog it reads comes from there; setup no longer fetches them one at a time itself.
+    assert "release-catalog-entries.*.json" not in setup
+    module = (ROOT / "release-candidate-dependencies" / "train_references.py").read_text()
+    assert '"reference-binding.sh"' in module and '"catalog-bundle-key.sh"' in module

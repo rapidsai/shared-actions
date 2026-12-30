@@ -10,7 +10,7 @@
     "schema_version": {"const": 1},
     "producer": {
       "description": "The tool that generated this document. Matches metadata.tools in the CycloneDX SBOM.",
-      "const": "rapidsai/shared-actions/release-catalog"
+      "pattern": "^[A-Za-z0-9_.-]+/shared-actions/release-catalog$"
     },
     "source": {"$ref": "#/$defs/source"},
     "entries": {
@@ -37,7 +37,17 @@
         "sha": {"type": "string", "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"},
         "workflow_ref": {"type": "string", "minLength": 1, "pattern": "^[^\\r\\n]+$"},
         "run_id": {"type": "string", "pattern": "^[1-9][0-9]*$"},
-        "run_attempt": {"type": "string", "pattern": "^[1-9][0-9]*$"}
+        "run_attempt": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+        "job": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*--[a-z0-9][a-z0-9-]*$"},
+        "matrix": {
+          "type": "object", "additionalProperties": false,
+          "required": ["arch", "cuda_version", "python_version"],
+          "properties": {
+            "arch": {"type": "string"},
+            "cuda_version": {"type": "string"},
+            "python_version": {"type": "string"}
+          }
+        }
       }
     },
     "package": {
@@ -50,7 +60,8 @@
         "name": {"type": "string", "minLength": 1},
         "version": {"type": "string", "minLength": 1},
         "build": {"type": "string", "minLength": 1},
-        "platform": {"type": "string", "minLength": 1}
+        "platform": {"type": "string", "minLength": 1},
+        "cuda_major": {"type": "string", "pattern": "^[0-9]+$"}
       }
     },
     "entry": {
@@ -64,7 +75,13 @@
         "package": {"$ref": "#/$defs/package"},
         "sbom": {"$ref": "#/$defs/relative_path"},
         "sbom_kind": {"const": "generated-identity"},
-        "provenance": {"$ref": "#/$defs/relative_path"}
+        "provenance": {"$ref": "#/$defs/relative_path"},
+        "requires": {
+          "description": "Names of the packages this package depends on, read from its own metadata: a Conda package's info/index.json depends, or a wheel's Requires-Dist except those only an extra installs. Absent when the format has no readable dependencies (a Maven JAR, or an identity from package_identity_file). Candidate rows download only the upstream packages their build reaches through these names.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        }
       }
     }
   }

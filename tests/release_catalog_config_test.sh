@@ -74,6 +74,12 @@ assert_invalid \
   '{"release_catalog_key":"archive:smoke","artifacts":[{"path":"smoke.tar.gz","package":{"ecosystem":"archive","name":"smoke","version":"1.0"}}]}' \
   'artifacts[0] has unknown field(s): package'
 
+# Candidate rows trust requires to choose what they download, so only the package's own metadata may supply it.
+assert_invalid \
+  per-artifact-requires \
+  '{"release_catalog_key":"archive:smoke","artifacts":[{"path":"smoke.tar.gz","package_identity_file":"package.json","requires":["librmm"]}]}' \
+  'artifacts[0] has unknown field(s): requires'
+
 assert_invalid \
   malformed-artifact \
   '{"release_catalog_key":"archive:smoke","artifacts":[{"file":"smoke.tar.gz","package_identity_file":false,"sbom":false}]}' \

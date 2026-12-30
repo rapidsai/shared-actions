@@ -95,6 +95,12 @@ dependency SBOM will add. That will be a new `sbom_kind` value and a new
 
 The action is used via `rapidsai/shared-actions/release-catalog`.
 
+Candidate builds use the separate `release-catalog-dispatch` action. It names
+each job's envelope `release-catalog-entries.<source-artifact>.json` and uploads
+through `upload-candidate-s3.sh`, which implements immutable content bundles and
+train membership records. The standard `release-catalog` action retains its
+existing envelope name and `upload-s3.sh` upload contract.
+
 Configuration, materialization, and upload failures appear as GitHub Actions
 error annotations. When the scripts run outside GitHub Actions, the same errors
 are written to stderr with the responsible script name.
@@ -217,3 +223,19 @@ provenance without an SBOM cannot be matched to a package by name and version.
 Although CycloneDX can carry some build metadata, embedding provenance in the
 SBOM would not replace the in-toto/SLSA statement and would couple evidence
 with different consumers and lifecycles.
+
+## Prerequisite state
+
+The action requires `RAPIDS_SHA` in the job environment. It must identify the
+repository revision actually checked out and built:
+
+- Conda build workflows set `RAPIDS_SHA` to `git rev-parse HEAD` immediately
+  after checkout.
+- Wheel and custom workflows use `rapids-github-info`; it uses `inputs.sha`
+  when supplied and otherwise sets `RAPIDS_SHA` to `git rev-parse HEAD`.
+
+This distinction matters when a reusable workflow checks out a repository or
+revision different from the workflow event. Direct callers must likewise set
+`RAPIDS_SHA` to the checked-out commit instead of assuming `${{ github.sha }}`
+names the built source. Variables written to `GITHUB_ENV` are available to the
+action when it runs as a subsequent job step.

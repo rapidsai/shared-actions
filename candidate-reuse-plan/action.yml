@@ -28,7 +28,8 @@ inputs:
     description: >-
       JSON written by the release-file generator: schema_version 1 and the build jobs, each with id, repository,
       project, unit, family, entrypoint, identity (its static with: values), needs and matrix. A CI image job
-      (family container) needs no job and its matrix is the image matrix. Give this or
+      (family container) needs no job and its matrix is the image matrix. whole_jobs lists the builds with no rows
+      here (id, repository, project), which only a patch train that carries their repository skips. Give this or
       manifest-file, not both.
     required: false
     default: ""
@@ -67,7 +68,8 @@ outputs:
     value: ${{ steps.plan.outputs.matrices }}
   reused-jobs:
     description: >-
-      JSON list of the jobs whose every row was reused; the release file skips them.
+      JSON list of the jobs whose every row was reused; the release file skips them. For a patch train, also every
+      job of a repository it does not patch, whose artifacts were bound from the base train.
     value: ${{ steps.plan.outputs.reused-jobs }}
   image-map:
     description: >-

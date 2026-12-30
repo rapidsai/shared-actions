@@ -239,3 +239,60 @@ revision different from the workflow event. Direct callers must likewise set
 `RAPIDS_SHA` to the checked-out commit instead of assuming `${{ github.sha }}`
 names the built source. Variables written to `GITHUB_ENV` are available to the
 action when it runs as a subsequent job step.
+
+## Planned build rows
+
+A build job in a generated release file passes its release-file job key
+(`project--job-name`, for example `raft--cpp-build`) as `job` to
+`release-catalog-dispatch`. The companion records it as `source.job`, next to
+the row's `source.matrix` (`arch`, `cuda_version`, `python_version`). Release
+tooling freezes the planned rows of every package unit and uses these fields to
+check that each planned row, and no other, produced catalog entries. A key that
+is not of that form is rejected. When `job` is empty the field is
+omitted, as for builds outside a release file.
+
+## Candidate build reuse
+
+For a release-candidate build, `release-candidate-dependencies` writes
+`RELEASE_CANDIDATE_UPSTREAM_INPUTS` to `GITHUB_ENV`. It is a sorted lock of the
+exact upstream Conda and wheel files actually materialized for the current job
+matrix. Each entry contains the file SHA-256 plus the producing RAPIDS
+repository SHA and build-input digest. `release-catalog` incorporates that lock
+into `build-record.json`. The same setup action writes
+`RELEASE_CANDIDATE_BUILD_INPUTS`, containing the checksum of the train lock
+receipt, the checksum of the train variant receipt, and the train's boolean
+`sccache` policy. It also records the frozen source-only dependency closure
+and build-tool revisions in `source_inputs`, and the train's release version
+and frozen package version maps in `versions`. The catalog uploader derives
+both again from the hashed train and catalog unit identities before accepting
+them, so a producer cannot omit or substitute an output-affecting source
+checkout or the versions its packages are stamped with. The record also includes the frozen `shared-workflows`,
+`shared-actions`, and `gha-tools` revisions and any build timestamp supplied to
+the package build. The timestamp is included because Conda packages and wheels
+can embed it in their bytes; workflows that do not use one record an empty,
+stable value. The record's SHA-256 determines the canonical
+artifact location. Therefore an unchanged build can be reused
+across candidate trains and GitHub retries, while a downstream build is
+necessarily distinct when an upstream package byte, selected upstream build, or
+shared build implementation changes. Lock, variant, or cache-policy changes
+also create a different canonical artifact identity, so an `sccache`-assisted
+build cannot be reused as a clean build. The locks intentionally omit GitHub
+run and attempt IDs.
+
+Package builds are not bit-for-bit reproducible, so every fresh
+build records a versioned `output_resolution` binding (policy
+`run-bound-rebuild`, train SHA-256, run ID and attempt). A rebuild with
+identical frozen inputs, such as a later train, a retry, or a rerun after a
+partial upload, therefore writes a new `artifacts/<repository>/<digest>`
+namespace instead of colliding with the earlier execution's objects. Reuse
+discovery compares the build record's inputs, not its digest, so compatible
+earlier builds are still found. An identical retry of the same attempt stays
+idempotent, and different bytes within one execution still fail.
+
+Before a candidate job can use this mechanism, its dependency setup compares
+the running reusable workflow SHA and composite-action SHA with the train's
+`shared-workflows` and `shared-actions` entries. It also installs `gha-tools`
+at the train's exact SHA and makes that checkout the job's tool path. The
+catalog uploader repeats the `shared-actions` and `gha-tools` comparison before
+writing S3 content. A mismatch is a build error, not an informational warning:
+one train must not combine artifacts produced by different shared build logic.

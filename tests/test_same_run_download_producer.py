@@ -69,3 +69,10 @@ def test_setup_captures_the_producer_for_the_generated_downloader_and_never_the_
     uses = [line.strip().split("=")[0].split(" ")[0] for line in text.splitlines() if "GITHUB_REPOSITORY" in line]
     assert len(uses) == 5
     assert [line for line in text.splitlines() if line.strip() == '"${GITHUB_REPOSITORY}"'] != []
+
+
+@pytest.mark.parametrize("action", ["release-candidate-dependencies", "release-catalog", "release-catalog-dispatch"])
+def test_actions_pass_the_producer_to_their_scripts(action):
+    text = (ROOT / action / "action.yml").read_text()
+    assert "producer-repository:" in text
+    assert "RELEASE_CANDIDATE_PRODUCER_REPOSITORY: ${{ inputs.producer-repository }}" in text

@@ -16,14 +16,16 @@ upstream finished.
 Writes to --github-output:
 - ``matrices``: JSON object, job id -> the matrix of its rows that build (only jobs with such rows);
 - ``reused-jobs``: JSON list of the jobs whose every row was reused, which the release file skips;
-Writes the plan to --summary, one line per row.
+Writes the plan to --summary: why rows build and the rows as matrices by job and outcome.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -31,13 +33,13 @@ import subprocess  # nosec B404 - jq, bash and this directory's scripts with fix
 import sys
 import tempfile
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 from row_key_inputs import build_inputs, row_locks, upstream_document
-from row_reuse import HEX64, S3, SAFE, bind_reuse, find_reuse
+from row_reuse import HEX64, S3, SAFE, _completed, bind_reuse, find_reuse
 from s3_boto import Boto3S3
 from upstream_selection import select_upstream
 
@@ -318,6 +320,243 @@ def _row_key(
     return key, json.loads(record_bytes)
 
 
+# What names a row, as opposed to what it was built from. The upload files every key record under this digest
+# (upload-candidate-s3.sh runs exactly this jq filter), so a row that misses can be compared with its previous build.
+ROW_DIGEST_JQ = "{producer: .producer.repository, row: .row, entrypoint: .build.entrypoint}"
+_HISTORY_RUN = re.compile(r"([0-9]+)-([0-9]+)\.json\Z")
+_TOOL_ORDER = ("gha-tools", "shared-actions", "shared-workflows")
+
+
+def row_digest(record: dict[str, Any]) -> str:
+    """sha256 of ROW_DIGEST_JQ applied to a key record, as jq -cSj prints it."""
+    named = {
+        "producer": (record.get("producer") or {}).get("repository"),
+        "row": record.get("row"),
+        "entrypoint": (record.get("build") or {}).get("entrypoint"),
+    }
+    return hashlib.sha256(
+        json.dumps(named, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def _previous_build(
+    s3: S3, job: dict[str, Any], record: dict[str, Any], context: dict[str, str], *, completed_only: bool = True
+) -> tuple[dict[str, Any], str, str] | None:
+    """The newest completed earlier build of this row, as (key record, run, attempt), or None; with
+    ``completed_only`` false, the newest earlier build whether or not its run completed.
+
+    The row digest names the producer, row and entrypoint, so jobs of one repository that build the same row with the
+    same entrypoint (raft's libraft, pylibraft and raft-dask wheels) file their history under one digest, one folder
+    per artifact. Only a build of the same release job (its job) is this row's: planning run 50953275822
+    compared 57 rows with a sibling job's build and said their release-file settings had changed.
+    """
+    repository = job["repository"].rsplit("/", 1)[-1]
+    prefix = f"{context['content_prefix']}/{repository}/row-reuse-history/{row_digest(record)}/"
+    candidate_job = _candidate_job(record)
+    runs: dict[tuple[int, int], list[str]] = {}
+    for key in s3.keys(prefix):
+        parts = key.removeprefix(prefix).split("/")
+        match = _HISTORY_RUN.fullmatch(parts[-1]) if len(parts) == 2 else None
+        if match is not None and SAFE.fullmatch(parts[0]) and match[1] != context["run_id"]:
+            runs.setdefault((int(match[1]), int(match[2])), []).append(key)
+    for (run, attempt), key in ((run, key) for run, keys in sorted(runs.items(), reverse=True) for key in sorted(keys)):
+        data = s3.get(key)
+        try:
+            entry = json.loads(data) if data is not None else None
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("key_record"), dict)
+            and HEX64.fullmatch(str(entry.get("train_sha256")))
+            and _candidate_job(entry["key_record"]) == candidate_job
+            and (
+                not completed_only
+                or _completed(s3, context["train_prefix"], entry["train_sha256"], str(run), str(attempt))
+            )
+        ):
+            return entry["key_record"], str(run), str(attempt)
+    return None
+
+
+def _candidate_job(record: dict[str, Any]) -> Any:
+    """The release job a key record was built for, or None for a record that names none."""
+    return ((record.get("build") or {}).get("identity") or {}).get("job")
+
+
+def _short(value: Any) -> str:
+    text = str(value)
+    if "@sha256:" in text:
+        return "sha256:" + text.split("@sha256:", 1)[1][:7]
+    return text[:7]
+
+
+def _upstream_by_repository(record: dict[str, Any]) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for dependency in record.get("upstream") or []:
+        repository = str((dependency.get("producer") or {}).get("repository") or "")
+        grouped.setdefault(repository, []).append(json.dumps(dependency, sort_keys=True))
+    return {repository: sorted(entries) for repository, entries in grouped.items()}
+
+
+def _lock_label(section: str, record: Any) -> str:
+    scope = record.get("scope") if isinstance(record, dict) and isinstance(record.get("scope"), dict) else {}
+    if section == "bootstrap_conda":
+        return f"bootstrap {record.get('package') if isinstance(record, dict) else record}"
+    if section == "conda":
+        return f"conda {scope.get('environment')}"
+    return f"wheel python {scope.get('python')}"
+
+
+def _locks_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | None:
+    """Which of the row's own lock records changed, or that the key moved from the receipt digest to them."""
+    now, then = current.get("row_locks"), previous.get("row_locks")
+    if now is None and then is None:
+        return None
+    if not isinstance(now, dict) or not isinstance(then, dict):
+        if isinstance(now, dict):
+            return "locks: now keyed on the row's own locks, not the train's receipt"
+        return "locks: now keyed on the train's receipt, not the row's own locks"
+    changed: list[str] = []
+    for section in ("bootstrap_conda", "conda", "wheel"):
+        now_records = {_lock_label(section, record): record for record in now.get(section) or []}
+        then_records = {_lock_label(section, record): record for record in then.get(section) or []}
+        changed.extend(
+            label
+            for label in sorted(set(now_records) | set(then_records))
+            if now_records.get(label) != then_records.get(label)
+        )
+    if changed:
+        return f"locks: {', '.join(changed)}"
+    return "locks changed" if now != then else None
+
+
+def _cause(
+    current: dict[str, Any], previous: dict[str, Any], *, skip_upstream: bool = False, skip_image: bool = False
+) -> str | None:
+    """Every input that differs from the row's previous build, in the order a reader would look for them.
+
+    ``skip_upstream`` leaves out the upstream packages, which aren't known while an upstream row builds in this run;
+    ``skip_image`` leaves out the CI image, which has no digest while it builds in this run. _miss_cause names those.
+    """
+    causes: list[str] = []
+    now, then = current.get("implementation_revisions") or {}, previous.get("implementation_revisions") or {}
+    if isinstance(now, str) != isinstance(then, str):
+        causes.append(f"tooling: development keys switched {'on' if isinstance(now, str) else 'off'}")
+        now, then = {}, {}
+    if isinstance(now, str):
+        now, then = {}, {}
+    tools = [
+        f"{tool} {_short(then.get(tool))} → {_short(now.get(tool))}"
+        for tool in dict.fromkeys((*_TOOL_ORDER, *sorted(set(now) | set(then))))
+        if now.get(tool) != then.get(tool)
+    ]
+    if tools:
+        causes.append(f"tooling: {', '.join(tools)}")
+    if not skip_image and current.get("runtime_image") != previous.get("runtime_image"):
+        causes.append(f"CI image: {_short(previous.get('runtime_image'))} → {_short(current.get('runtime_image'))}")
+    now_bases = (current.get("build_inputs") or {}).get("base_images") or {}
+    then_bases = (previous.get("build_inputs") or {}).get("base_images") or {}
+    for argument in sorted(set(now_bases) | set(then_bases)):
+        now_base, then_base = now_bases.get(argument), then_bases.get(argument)
+        if now_base != then_base:
+            now_tag, then_tag = str(now_base).split("@", 1)[0], str(then_base).split("@", 1)[0]
+            if now_tag != then_tag:
+                causes.append(f"base image: {argument} {then_tag} → {now_tag}")
+            else:
+                causes.append(f"base image: {argument} {_short(then_base)} → {_short(now_base)}")
+    if not skip_upstream:
+        now_upstream, then_upstream = _upstream_by_repository(current), _upstream_by_repository(previous)
+        causes.extend(
+            f"upstream: {repository} changed"
+            for repository in sorted(set(now_upstream) | set(then_upstream))
+            if now_upstream.get(repository) != then_upstream.get(repository)
+        )
+    now_producer, then_producer = current.get("producer") or {}, previous.get("producer") or {}
+    if now_producer.get("sha") != then_producer.get("sha"):
+        before, after = _short(then_producer.get("sha")), _short(now_producer.get("sha"))
+        causes.append(f"source: {now_producer.get('repository')} {before} → {after}")
+    locks = _locks_cause(current, previous)
+    if locks is not None:
+        causes.append(locks)
+    now_inputs, then_inputs = current.get("build_inputs") or {}, previous.get("build_inputs") or {}
+    now_train, then_train = now_inputs.get("train_inputs") or {}, then_inputs.get("train_inputs") or {}
+    # A key with row locks has no receipt digest; the move between the two is named by the locks cause above.
+    fields = [("variant_receipt_sha256", "variants")]
+    if locks is None:
+        fields.insert(0, ("lock_receipt_sha256", "locks"))
+    causes.extend(f"{label} changed" for field, label in fields if now_train.get(field) != then_train.get(field))
+    causes.extend(
+        f"{label} changed"
+        for field, label in (
+            ("build_policy", "build policy"),
+            ("source_inputs", "build sources or tools"),
+            ("versions", "package versions"),
+            ("build_implementation_repositories", "tooling repositories"),
+            ("refresh_key", "image refresh key"),
+        )
+        if now_inputs.get(field) != then_inputs.get(field)
+    )
+    now_row, then_row = current.get("image_row") or {}, previous.get("image_row") or {}
+    causes.extend(
+        f"ci-imgs matrix row: {name}"
+        for name in sorted(set(now_row) | set(then_row))
+        if now_row.get(name) != then_row.get(name)
+    )
+    now_build, then_build = current.get("build") or {}, previous.get("build") or {}
+    if now_build.get("entrypoint") != then_build.get("entrypoint"):
+        causes.append("release entrypoint changed")
+    now_identity, then_identity = now_build.get("identity") or {}, then_build.get("identity") or {}
+    settings = [
+        name
+        for name in sorted(set(now_identity) | set(then_identity))
+        if now_identity.get(name) != then_identity.get(name)
+    ]
+    if settings:
+        causes.append(f"release-file settings: {', '.join(settings)}")
+    if not causes and now_inputs != then_inputs:
+        causes.append("build inputs changed")
+    return "; ".join(causes) or None
+
+
+def _miss_cause(
+    s3: S3,
+    job: dict[str, Any],
+    record: dict[str, Any],
+    context: dict[str, str],
+    cascade: str | None = None,
+    *,
+    skip_upstream: bool = False,
+    skip_image: bool = False,
+) -> str:
+    """Why a row that missed builds, compared with the newest earlier build of it, and naming that build.
+
+    The newest build is the comparison whether or not its run completed: release run 49716246251 compared with an
+    older completed build and blamed a gha-tools bump the row's newest build already had, when only its locks had
+    changed. If the newest build had the same inputs, the newest completed build is named as well. ``cascade`` names
+    what builds in this run before the row (its CI image or an upstream row); it comes after the row's own changes,
+    which are compared without the inputs that cascade leaves unknown.
+    """
+    skips = {"skip_upstream": skip_upstream, "skip_image": skip_image}
+    tail = f"; {cascade}" if cascade else ""
+    latest = _previous_build(s3, job, record, context, completed_only=False)
+    if latest is None:
+        return cascade or "no earlier build of this row"
+    then, run, attempt = latest
+    cause = _cause(record, then, **skips)
+    if cause is not None:
+        return f"{cause} (since run {run}.{attempt}){tail}"
+    completed = _previous_build(s3, job, record, context)
+    if completed is not None and completed[1:] != (run, attempt):
+        older = _cause(record, completed[0], **skips)
+        if older is not None:
+            return (
+                f"{older} (since run {completed[1]}.{completed[2]}; run {run}.{attempt} had the same inputs "
+                f"but could not be reused){tail}"
+            )
+    return cascade or f"the earlier build in run {run}.{attempt} could not be reused"
+
+
 def _label(row: dict[str, str]) -> str:
     return f"{row['CUDA_VER']}, {row['PY_VER']}, {row['ARCH']}"
 
@@ -359,8 +598,10 @@ def plan(
         for job in jobs
     }
     order = {job["id"]: position for position, job in enumerate(jobs)}
+    jobs_by_id = {job["id"]: job for job in jobs}
     bound: dict[str, list[dict[str, Any]]] = {}
     reused: set[str] = set()
+    missed_rows: dict[str, list[dict[str, str]]] = {}  # job -> its rows that build, for the jobs below it to name
     matrices: dict[str, Any] = {}
     outcomes: list[tuple[str, str, str]] = []
     context = {
@@ -388,10 +629,25 @@ def plan(
                 build = build_inputs(train, _source_inputs(train_path, job["unit"], workspace))
                 rest = job["matrix"]["include"]
                 if building:
+                    nearest = _nearest_upstream(job, building, upstream_of, jobs_by_id)
+                    # The row can't be looked up, but its own previous build says whether something of its own changed;
+                    # failing that, the cause is the matching row of the first upstream job that builds.
                     rows[job["id"]] = [
                         (
                             row,
-                            _done(f"upstream: {building[0]} builds"),
+                            pool.submit(
+                                _cascaded_row,
+                                s3,
+                                job,
+                                row,
+                                train,
+                                build,
+                                locks,
+                                image_map,
+                                workspace,
+                                context,
+                                _upstream_text(nearest, missed_rows[nearest], row),
+                            ),
                             True,
                         )
                         for row in rest
@@ -417,7 +673,7 @@ def plan(
                 for row, future, cascaded in sorted(rows[job["id"]], key=lambda item: position[id(item[0])]):
                     if cascaded:
                         missed.append(row)
-                        cause = future.result()
+                        cause, _ = future.result()
                         outcomes.append((job["id"], _label(row), f"builds: {cause}"))
                         continue
                     references, outcome = future.result()
@@ -427,6 +683,7 @@ def plan(
                     else:
                         bound[job["id"]].extend(references)
                         outcomes.append((job["id"], _label(row), outcome))
+                missed_rows[job["id"]] = missed
                 if missed:
                     matrices[job["id"]] = {"include": missed}
                 else:
@@ -435,13 +692,6 @@ def plan(
             pending = [job for job in pending if job["id"] not in decided]
     reused_jobs = sorted(reused, key=order.__getitem__)
     return matrices, reused_jobs, outcomes, image_map
-
-
-def _done(value: str) -> Future:
-    """An already-decided outcome, in the same form as the rows the pool decides."""
-    future: Future = Future()
-    future.set_result(value)
-    return future
 
 
 def _decide_row(
@@ -467,7 +717,7 @@ def _decide_row(
     elapsed = time.monotonic() - started
     print(f"{job['id']} {_label(row)}: reuse key {key} ({elapsed:.1f} s)", flush=True)
     if chosen is None:
-        return None, "no earlier build with the same inputs"
+        return None, _miss_cause(s3, job, key_record, context)
     references = list(bind_reuse(s3, args, chosen).values())
     return references, f"reused from run {chosen[0]}.{chosen[1]}"
 
@@ -481,9 +731,172 @@ def _linked(outcome: str, runs_url: str) -> str:
     return _RUN_REFERENCE.sub(lambda match: f"[{match[0]}]({runs_url}/{match[1]}/attempts/{match[2]})", outcome)
 
 
+def _nearest_upstream(
+    job: dict[str, Any], building: list[str], upstream_of: dict[str, set[str]], jobs_by_id: dict[str, dict[str, Any]]
+) -> str:
+    """The building upstream job a row waits for most directly: one no other building upstream job waits for, of the
+    row's own repository if there is one, else the first in manifest order.
+
+    ``building`` is in manifest order and holds every upstream job that builds, through the unit closure, so its first
+    job is usually the farthest: planning run 50939525338 named raft--cpp-build on cuml's Python rows, which wait for
+    cuml's C++ rows, which build because raft's do.
+    """
+    nearest = [up for up in building if not any(up in upstream_of[other] for other in building if other != up)]
+    own = [up for up in nearest if jobs_by_id[up]["repository"] == job["repository"]]
+    return (own or nearest)[0]
+
+
+def _upstream_text(job_id: str, missed: list[dict[str, str]], row: dict[str, str]) -> str:
+    """Name the upstream job's building row that matches this row: same arch and CUDA, else same arch, else its first.
+
+    A CUDA-agnostic upstream (rapids-logger builds only CUDA 13.4.3 and serves both majors) matches by arch alone.
+    """
+    match = (
+        next((other for other in missed if (other["ARCH"], other["CUDA_VER"]) == (row["ARCH"], row["CUDA_VER"])), None)
+        or next((other for other in missed if other["ARCH"] == row["ARCH"]), None)
+        or missed[0]
+    )
+    return f"upstream: {job_id} {_label(match)} builds"
+
+
+def _cascaded_row(
+    s3: S3,
+    job: dict[str, Any],
+    row: dict[str, str],
+    train: dict[str, Any],
+    build: dict[str, Any],
+    locks: dict[str, Any],
+    image_map: dict[str, str],
+    workspace: Path,
+    context: dict[str, str],
+    upstream: str,
+) -> tuple[str, bool]:
+    """Why a row whose upstream builds in this run builds: a change of its own if any, else that upstream row.
+
+    Returns (the cause, whether the row may still be reused once its upstream finished): only when nothing of its
+    own changed since an earlier build of it. A build that was verified but whose run never completed counts here,
+    since reuse can take it (row_reuse.py); the cause names the newest earlier build either way (_miss_cause).
+    """
+    computed = _row_key(job, row, train, build, locks, [], image_map, workspace)
+    if computed is None:
+        return "no reuse key", False
+    current = computed[1]
+    previous = _previous_build(s3, job, current, context) or _previous_build(
+        s3, job, current, context, completed_only=False
+    )
+    if previous is None:
+        return "no earlier build of this row", False
+    return (
+        _miss_cause(s3, job, current, context, upstream, skip_upstream=True),
+        _own_cause(current, previous[0]) is None,
+    )
+
+
+def _own_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | None:
+    """The first input of the row's own that differs from an earlier build of it, ignoring its upstream packages."""
+    return _cause(current, previous, skip_upstream=True)
+
+
 def tooling_in_keys(train: dict[str, Any]) -> bool:
     """False when the train keys rows without the tooling commits (a per-release development setting)."""
     return (train.get("candidate_build_policy") or {}).get("tooling_in_reuse_keys", True) is not False
+
+
+_BUILDS = "builds: "
+_REUSED = re.compile(r"reused from run ([0-9]+)\.([0-9]+)\Z")
+_SINCE = re.compile(r" \(since run [^)]*\)")
+_TOOLING = "tooling: "
+# The one tooling pin chosen by hand: shared-actions and gha-tools are the revisions that shared-workflows commit uses.
+_CHOSEN_TOOL = "shared-workflows "
+_SETTINGS = "release-file settings: "
+# _label's two forms, read back into the axes a row is shown by. Other matrix keys (a wheel row's package-name) are
+# not in the label, so rows differing only there are counted together.
+_ROW_LABEL = re.compile(r"([^,\s]+), ([^,\s]+), ([^,\s]+)\Z")
+_IMAGE_LABEL = re.compile(r"([^,\s]+) ([^,\s]+), ([^,\s]+), ([^,\s]+)\Z")
+_ROW_AXES = ("CUDA", "Python", "arch")
+_IMAGE_AXES = ("image", "CUDA", "Python", "arch")
+
+
+def build_reason(outcome: str) -> str:
+    """The first reason a row builds, which is enough to group it on.
+
+    An outcome names every input that changed since the row's newest build, then what builds before it in this run,
+    e.g. "builds: tooling: gha-tools a → b, shared-workflows c → d (since run 1.1); CI image: ci-conda amd64 builds".
+    Grouping on the whole text gave every combination a line. The first reason is the earliest in _cause's order;
+    of tooling pins only shared-workflows is named when it moved, because the others follow from it, and only by the
+    pin it moves to, so rows last built at different older pins share a line. Release-file settings reasons drop which
+    keys changed. The train's reuse-plan.md keeps every outcome whole.
+    """
+    reason = _SINCE.sub("", outcome.removeprefix(_BUILDS)).split("; ", 1)[0]
+    if reason.startswith(_TOOLING):
+        tools = reason.removeprefix(_TOOLING).split(", ")
+        tool = ([tool for tool in tools if tool.startswith(_CHOSEN_TOOL)] or tools)[0]
+        name, arrow, new_pin = tool.partition(" → ")
+        reason = _TOOLING + (f"{name.split(' ', 1)[0]} → {new_pin}" if arrow else tool)
+    elif reason.startswith(_SETTINGS):
+        reason = "release-file settings changed"
+    return reason
+
+
+def _point(job: str, label: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    for pattern, axes in ((_ROW_LABEL, _ROW_AXES), (_IMAGE_LABEL, _IMAGE_AXES)):
+        match = pattern.fullmatch(label)
+        if match:
+            return axes, match.groups()
+    raise PlanError(f"a row of {job} has a label this summary cannot read: {label!r}")
+
+
+def _blocks(points: set[tuple[str, ...]]) -> list[tuple[frozenset[str], ...]]:
+    """Cover ``points`` exactly with full matrices (a set of values on each axis), as few as this finds."""
+    values = tuple(frozenset(point[axis] for point in points) for axis in range(len(next(iter(points)))))
+    if math.prod(len(axis) for axis in values) == len(points):
+        return [values]
+    split = max(range(len(values)), key=lambda axis: len(values[axis]))
+    blocks = [
+        block
+        for value in sorted(values[split])
+        for block in _blocks({point for point in points if point[split] == value})
+    ]
+    merged = True
+    while merged:  # two matrices that differ on one axis only are one matrix
+        merged = False
+        pairs = [(i, j) for i in range(len(blocks)) for j in range(i + 1, len(blocks))]
+        for first, second in pairs:
+            differ = [axis for axis in range(len(values)) if blocks[first][axis] != blocks[second][axis]]
+            if len(differ) == 1:
+                axis = differ[0]
+                union = blocks[first][axis] | blocks[second][axis]
+                blocks[first] = (*blocks[first][:axis], union, *blocks[first][axis + 1 :])
+                del blocks[second]
+                merged = True
+                break
+    return blocks
+
+
+def _row_lines(outcomes: list[tuple[str, str, str]], runs_url: str) -> list[str]:
+    """One table line per job, outcome and full matrix of rows, instead of one per row."""
+    groups: dict[tuple[str, str, tuple[str, ...]], collections.Counter[tuple[str, ...]]] = collections.defaultdict(
+        collections.Counter
+    )
+    for job, label, outcome in outcomes:
+        reused = _REUSED.fullmatch(outcome)
+        if not reused and not outcome.startswith(_BUILDS):
+            raise PlanError(f"a row of {job} has outcome {outcome!r}, neither builds nor reused")
+        shown = f"reused from {_linked(reused[0].removeprefix('reused from '), runs_url)}" if reused else "build"
+        axes, point = _point(job, label)
+        groups[(job, shown, axes)][point] += 1
+    lines = []
+    for (job, shown, axes), counts in sorted(groups.items(), key=lambda g: (g[0][0], g[0][1] != "build", g[0][1])):
+        for block in _blocks(set(counts)):
+            rows = sum(n for point, n in counts.items() if all(v in block[a] for a, v in enumerate(point)))
+            matrix = " · ".join(f"{name} {', '.join(sorted(block[a]))}" for a, name in enumerate(axes))
+            lines.append(f"| {job} | {rows} | {matrix} | {shown} |")
+    return lines
+
+
+def _details(summary: str, body: list[str]) -> list[str]:
+    # The blank line after <summary> lets GitHub render the Markdown table inside the block.
+    return ["<details>", f"<summary>{summary}</summary>", "", *body, "", "</details>", ""]
 
 
 def _summary(
@@ -492,8 +905,14 @@ def _summary(
     runs_url: str,
     *,
     development: bool = False,
+    condensed: bool = True,
 ) -> str:
-    """The reuse plan for a run's summary page, one line per row."""
+    """The reuse plan for a run's summary page; ``condensed=False`` is the train plan's record, one line per row.
+
+    A release run's table of every row and its whole outcome ran to 226 lines on 26.12 (run 49933535273), so a run
+    shows why rows build, one line per first reason, and its rows as matrices by job and outcome, as Create/Update
+    Train's page shows its plan.
+    """
     notice = (
         [
             "**Development: the tooling commits are not in this train's reuse keys**"
@@ -510,9 +929,22 @@ def _summary(
         f"{len(reused_jobs)} jobs reused in full and skipped; their rows are listed here, not as jobs.",
         "",
     ]
-    lines += ["| Job | Row | Outcome |", "| --- | --- | --- |"]
-    lines += [f"| {job} | {row} | {_linked(outcome, runs_url)} |" for job, row, outcome in outcomes]
-    return "\n".join(lines) + "\n"
+    if not condensed:
+        lines += ["| Job | Row | Outcome |", "| --- | --- | --- |"]
+        lines += [f"| {job} | {row} | {_linked(outcome, runs_url)} |" for job, row, outcome in outcomes]
+        return "\n".join(lines) + "\n"
+    rows = _row_lines(outcomes, runs_url)
+    reasons = collections.Counter(build_reason(outcome) for _, _, outcome in outcomes if outcome.startswith(_BUILDS))
+    if reasons:
+        lines += _details(
+            f"Why rows build ({len(reasons)} reason{'' if len(reasons) == 1 else 's'})",
+            ["| Rows | Reason |", "| ---: | --- |", *(f"| {n} | {reason} |" for reason, n in reasons.most_common())],
+        )
+    lines += _details(
+        f"Rows by job and outcome ({len(outcomes)} rows, {len(rows)} lines)",
+        ["| Job | Rows | Matrix | Outcome |", "| --- | ---: | --- | --- |", *rows],
+    )
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:

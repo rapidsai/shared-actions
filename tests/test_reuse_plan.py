@@ -352,6 +352,23 @@ def test_everything_reused_skips_every_job_and_binds_every_row(store, tmp_path):
         assert binding["train_sha256"] == CURRENT
 
 
+def test_an_upstream_miss_builds_that_row_and_every_job_consuming_its_job(store, tmp_path):
+    earlier_run(store, tmp_path, skip_logger_arch="amd64")
+    matrices, reused, outcomes, _ = run_plan(tmp_path)
+    assert matrices == {
+        "rapids-logger--conda-cpp-build": {"include": rows("amd64")},
+        "kvikio--cpp-build": {"include": rows("amd64", "arm64")},
+    }
+    assert reused == []
+    # The reusable arm64 row is still bound; kvikio waits for its upstream job and decides in-row.
+    assert get(store, f"train-state/{CURRENT}/rapids-logger/reuse-bindings/{RUN}/rapids-logger_conda_cpp_arm64.json")
+    assert not (store / f"train-state/{CURRENT}/kvikio/reuse-bindings").exists()
+    kvikio = [outcome for job, _, outcome in outcomes if job == "kvikio--cpp-build"]
+    # Only the first thing that forced the build: the rapids-logger row that had no earlier build.
+    # kvikio has no earlier build of its own, which is all its rows need to say.
+    assert kvikio == ["builds: no earlier build of this row"] * 2
+
+
 KVIKIO_JAVA_JOB = {
     "id": "kvikio--java-build",
     "repository": "rapidsai/kvikio",
@@ -540,6 +557,23 @@ def cli_store(monkeypatch):
     monkeypatch.setattr(reuse_plan, "Boto3S3", S3)
 
 
+def test_cli_writes_the_outputs_and_the_summary(store, tmp_path, cli_store, capsys):
+    earlier_run(store, tmp_path, skip_logger_arch="amd64")
+    output, summary = tmp_path / "github-output", tmp_path / "summary.md"
+    assert reuse_plan.main(cli_arguments(tmp_path, MANIFEST, IMAGES, output, summary)) == 0
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(outputs["reused-jobs"]) == []
+    assert json.loads(outputs["matrices"])["rapids-logger--conda-cpp-build"] == {"include": rows("amd64")}
+    table = summary.read_text()
+    # A run is a link to that run attempt, not a bare number.
+    run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
+    row = "| rapids-logger--conda-cpp-build | 1 | CUDA 13.4.3 · Python 3.12 · arch"
+    assert f"{row} arm64 | reused from {run_link} |" in table
+    assert f"{row} amd64 | build |" in table
+    assert "| no earlier build of this row |" in table
+    assert "reuse key" in capsys.readouterr().out
+
+
 def test_cli_fails_closed_on_a_bad_plan(store, tmp_path, cli_store):
     output = tmp_path / "github-output"
     arguments = cli_arguments(tmp_path, {"schema_version": 1, "jobs": []}, {}, output, tmp_path / "summary.md")
@@ -684,6 +718,46 @@ def test_the_summary_links_need_a_valid_server_and_repository(store, tmp_path, s
     assert not output.exists()
 
 
+def current_record(tmp_path, job, row, references=()):
+    return key_for(tmp_path, job, row, list(references), S3("candidate-store"))[1]
+
+
+def history(root, job, row, key_record, *, run="300", attempt="1", train=EARLIER, complete=True, artifact=None):
+    """A previous build of the row, filed under the row as the upload files it."""
+    repository = job["repository"].rsplit("/", 1)[-1]
+    digest = reuse_plan.row_digest(key_record)
+    key = hashlib.sha256(json.dumps(key_record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    artifact = artifact or f"{repository}_conda_cpp_{row['ARCH']}"
+    put(
+        root,
+        f"artifacts/{repository}/row-reuse-history/{digest}/{artifact}/{run}-{attempt}.json",
+        json.dumps(
+            {
+                "schema_version": 1,
+                "row_reuse_key": key,
+                "key_record": key_record,
+                "train_sha256": train,
+                "run_id": run,
+                "run_attempt": attempt,
+            }
+        ).encode(),
+    )
+    if complete:
+        put(
+            root,
+            f"train-state/{train}/completions/{run}.{attempt}.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "train_sha256": train,
+                    "run_id": run,
+                    "run_attempt": attempt,
+                    "result": "complete",
+                }
+            ).encode(),
+        )
+
+
 def changed(record, path, value):
     record = json.loads(json.dumps(record))
     target = record
@@ -691,6 +765,157 @@ def changed(record, path, value):
         target = target[part]
     target[path[-1]] = value
     return record
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "cause"),
+    [
+        (("implementation_revisions", "shared-actions"), "9" * 40, "tooling: shared-actions 9999999 → 4444444"),
+        (
+            ("runtime_image",),
+            "ghcr.io/rapidsai/release-candidates/ci-conda@sha256:" + "0" * 64,
+            "CI image: sha256:0000000 → sha256:6666666",
+        ),
+        (("producer", "sha"), "0" * 40, "source: rapidsai/rapids-logger 0000000 → 1111111"),
+        (("row_locks", "conda", 0, "sha256"), "0" * 64, "locks: conda build"),
+        (("row_locks", "bootstrap_conda", 1, "sha256"), "0" * 64, "locks: bootstrap rapids-dependency-file-generator"),
+        (("build", "identity", "script"), "ci/old.sh", "release-file settings: script"),
+    ],
+)
+def test_a_root_miss_names_the_first_input_that_changed(store, tmp_path, path, value, cause):
+    row = LOGGER_JOB["matrix"]["include"][0]
+    history(store, LOGGER_JOB, row, changed(current_record(tmp_path, LOGGER_JOB, row), path, value))
+    _, _, outcomes, _ = run_plan(tmp_path)
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause} (since run 300.1)") in outcomes
+
+
+def test_every_input_that_changed_is_named_in_reading_order(store, tmp_path):
+    row = LOGGER_JOB["matrix"]["include"][0]
+    previous = changed(current_record(tmp_path, LOGGER_JOB, row), ("producer", "sha"), "0" * 40)
+    previous = changed(previous, ("implementation_revisions", "shared-actions"), "9" * 40)
+    previous = changed(previous, ("implementation_revisions", "gha-tools"), "8" * 40)
+    previous = changed(previous, ("row_locks", "conda", 1, "closure_sha256"), "0" * 64)
+    history(store, LOGGER_JOB, row, previous)
+    _, _, outcomes, _ = run_plan(tmp_path)
+    cause = (
+        "tooling: gha-tools 8888888 → 3333333, shared-actions 9999999 → 4444444; "
+        "source: rapidsai/rapids-logger 0000000 → 1111111; locks: conda host"
+    )
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause} (since run 300.1)") in outcomes
+
+
+def test_a_row_keyed_before_row_locks_names_the_key_format_change():
+    current = {"row_locks": {"schema_version": 1, "bootstrap_conda": [], "conda": [], "wheel": []}, "build_inputs": {}}
+    previous = {"build_inputs": {"train_inputs": {"lock_receipt_sha256": "0" * 64}}}
+    assert reuse_plan._cause(current, previous) == "locks: now keyed on the row's own locks, not the train's receipt"
+
+
+def test_an_upstream_package_change_names_the_upstream_repository(store, tmp_path):
+    loggers = earlier_run(store, tmp_path)
+    row = KVIKIO_JOB["matrix"]["include"][0]
+    previous = current_record(tmp_path, KVIKIO_JOB, row, loggers)
+    previous["upstream"][0]["sha256"] = "0" * 64
+    # The earlier run's kvikio rows are indexed under today's key; remove them so this row misses on its own.
+    for path in (store / "artifacts/kvikio/row-reuse-index").rglob("*.json"):
+        path.unlink()
+    history(store, KVIKIO_JOB, row, previous)
+    _, _, outcomes, _ = run_plan(tmp_path)
+    cause = "builds: upstream: rapidsai/rapids-logger changed (since run 300.1)"
+    assert (KVIKIO_JOB["id"], "13.4.3, 3.12, amd64", cause) in outcomes
+
+
+def test_a_row_without_a_previous_build_says_so(store, tmp_path):
+    _, _, outcomes, _ = run_plan(tmp_path)
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", "builds: no earlier build of this row") in outcomes
+
+
+def test_the_newest_earlier_build_is_the_comparison_whether_or_not_its_run_completed(store, tmp_path):
+    # Release run 49716246251 blamed gha-tools: the newest completed build predated a gha-tools bump, but the newest
+    # build of the row (in a cancelled run) had today's gha-tools, and only the locks changed since it.
+    row = LOGGER_JOB["matrix"]["include"][0]
+    record = current_record(tmp_path, LOGGER_JOB, row)
+    stale_locks = changed(record, ("row_locks", "bootstrap_conda", 0, "sha256"), "0" * 64)
+    history(
+        store, LOGGER_JOB, row, changed(stale_locks, ("implementation_revisions", "gha-tools"), "8" * 40), run="300"
+    )
+    history(store, LOGGER_JOB, row, stale_locks, run="350", complete=False)
+    _, _, outcomes, _ = run_plan(tmp_path)
+    expected = (
+        LOGGER_JOB["id"],
+        "13.4.3, 3.12, amd64",
+        "builds: locks: bootstrap rapids-build-backend (since run 350.1)",
+    )
+    assert expected in outcomes
+
+
+def test_a_newest_build_with_the_same_inputs_names_the_completed_build_it_differs_from(store, tmp_path):
+    row = LOGGER_JOB["matrix"]["include"][0]
+    record = current_record(tmp_path, LOGGER_JOB, row)
+    history(store, LOGGER_JOB, row, changed(record, ("producer", "sha"), "0" * 40), run="300")
+    history(store, LOGGER_JOB, row, record, run="350", complete=False)
+    _, _, outcomes, _ = run_plan(tmp_path)
+    cause = (
+        "source: rapidsai/rapids-logger 0000000 → 1111111 "
+        "(since run 300.1; run 350.1 had the same inputs but could not be reused)"
+    )
+    assert (LOGGER_JOB["id"], "13.4.3, 3.12, amd64", f"builds: {cause}") in outcomes
+
+
+def test_a_cascaded_row_names_its_own_change_before_its_upstream(store, tmp_path):
+    # Release run 45740919736 named the upstream job's cause on every kvikio row, though kvikio's own tooling changed.
+    for job in (LOGGER_JOB, KVIKIO_JOB):
+        for row in job["matrix"]["include"]:
+            history(
+                store,
+                job,
+                row,
+                changed(current_record(tmp_path, job, row), ("implementation_revisions", "shared-actions"), "9" * 40),
+            )
+    _, _, outcomes, _ = run_plan(tmp_path)
+    kvikio = {outcome for job, _, outcome in outcomes if job == KVIKIO_JOB["id"]}
+    assert kvikio == {
+        f"builds: tooling: shared-actions 9999999 → 4444444 (since run 300.1); "
+        f"upstream: rapids-logger--conda-cpp-build 13.4.3, 3.12, {arch} builds"
+        for arch in ("amd64", "arm64")
+    }
+
+
+def test_a_cascaded_row_with_nothing_else_changed_names_its_matching_upstream_row(store, tmp_path):
+    # Only the upstream changed for kvikio, so it names the rapids-logger row with its own arch and CUDA (rapids-logger
+    # builds only CUDA 13.4.3, which serves both CUDA majors, so the arch is what must match).
+    for row in KVIKIO_JOB["matrix"]["include"]:
+        previous = current_record(tmp_path, KVIKIO_JOB, row)
+        previous["upstream"] = [{"producer": {"repository": "rapidsai/rapids-logger"}, "sha256": "0" * 64}]
+        history(store, KVIKIO_JOB, row, previous)
+    _, _, outcomes, _ = run_plan(tmp_path)
+    assert {(row, outcome) for job, row, outcome in outcomes if job == KVIKIO_JOB["id"]} == {
+        (f"13.4.3, 3.12, {arch}", f"builds: upstream: rapids-logger--conda-cpp-build 13.4.3, 3.12, {arch} builds")
+        for arch in ("amd64", "arm64")
+    }
+
+
+def test_the_row_digest_is_the_uploads_jq_filter():
+    upload = (Path(__file__).parents[1] / "release-catalog" / "upload-candidate-s3.sh").read_text()
+    assert f"jq -cSj '{reuse_plan.ROW_DIGEST_JQ}'" in upload
+    record = {
+        "producer": {"repository": "rapidsai/kvikio", "sha": "1" * 40},
+        "build": {"entrypoint": "x-release"},
+        "row": {
+            "unit": "conda:kvikio",
+            "family": "conda",
+            "arch": "arm64",
+            "cuda_version": "12.9.2",
+            "python_version": "3.12",
+        },
+        "runtime_image": "ignored",
+    }
+    jq = subprocess.run(
+        [shutil.which("jq") or "jq", "-cSj", reuse_plan.ROW_DIGEST_JQ],
+        input=json.dumps(record).encode(),
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert reuse_plan.row_digest(record) == hashlib.sha256(jq).hexdigest()
 
 
 def test_the_plan_uses_more_workers_on_a_bigger_runner(monkeypatch):
@@ -751,6 +976,13 @@ def test_the_summary_says_when_tooling_is_out_of_the_keys(store, tmp_path):
     assert "Development: the tooling commits are not in this train's reuse keys" in summary
     assert reuse_plan.tooling_in_keys(development) is False
     assert reuse_plan.tooling_in_keys(TRAIN) is True
+
+
+def test_switching_the_development_setting_is_named_as_a_tooling_change():
+    current = {"implementation_revisions": "excluded for development"}
+    previous = {"implementation_revisions": {"shared-actions": "4" * 40}}
+    assert reuse_plan._cause(current, previous) == "tooling: development keys switched on"
+    assert reuse_plan._cause(previous, current) == "tooling: development keys switched off"
 
 
 def _run_plan_step(tmp_path, **overrides):
@@ -827,3 +1059,50 @@ def test_the_action_refuses_no_manifest_two_manifests_or_a_missing_file(tmp_path
     # The plan never started, so nothing was decided or bound.
     assert not recorded.exists()
     assert not (tmp_path / "github-output").exists()
+
+
+def test_a_version_only_change_is_named_as_such():
+    # Alpha to final on the same commits: the operator sees why every row rebuilds.
+    previous = {"build_inputs": {"versions": {"release_version": "26.12", "package_versions": {"conda": "26.12.00"}}}}
+    current = {"build_inputs": {"versions": {"release_version": "26.12", "package_versions": {"conda": "26.12.01"}}}}
+    assert reuse_plan._cause(current, previous) == "package versions changed"
+
+
+def _with_candidate_job(job):
+    return {**job, "identity": {**job["identity"], "job": job["id"]}}
+
+
+def test_a_row_is_compared_with_its_own_jobs_history_not_a_sibling_job_sharing_its_row(store, tmp_path):
+    # Planning run 50953275822 said 57 rows changed release-file settings (job, package-name, script):
+    # raft's libraft, pylibraft and raft-dask wheel jobs build the same row with the same entrypoint, so their history
+    # shares a row digest, and each row was compared with whichever job's build was listed first.
+    logger = _with_candidate_job(LOGGER_JOB)
+    row = logger["matrix"]["include"][0]
+    record = current_record(tmp_path, logger, row)
+    history(store, logger, row, changed(record, ("producer", "sha"), "0" * 40), run="300")
+    sibling = changed(record, ("build", "identity", "job"), "rapids-logger--conda-cpp-build-extra")
+    sibling = changed(sibling, ("build", "identity", "script"), "ci/build_extra.sh")
+    history(store, logger, row, sibling, run="350", artifact="rapids-logger_extra_amd64")
+    _, _, outcomes, _ = run_plan(tmp_path, {"schema_version": 1, "jobs": [KVIKIO_JOB, logger]})
+    expected = "builds: source: rapidsai/rapids-logger 0000000 → 1111111 (since run 300.1)"
+    assert (logger["id"], "13.4.3, 3.12, amd64", expected) in outcomes
+
+
+def test_a_row_with_only_a_sibling_jobs_history_has_no_earlier_build(store, tmp_path):
+    logger = _with_candidate_job(LOGGER_JOB)
+    row = logger["matrix"]["include"][0]
+    sibling = changed(current_record(tmp_path, logger, row), ("build", "identity", "job"), "other-job")
+    history(store, logger, row, sibling, artifact="rapids-logger_other_amd64")
+    _, _, outcomes, _ = run_plan(tmp_path, {"schema_version": 1, "jobs": [KVIKIO_JOB, logger]})
+    assert (logger["id"], "13.4.3, 3.12, amd64", "builds: no earlier build of this row") in outcomes
+
+
+def test_a_row_waiting_on_upstream_builds_names_the_nearest_one(store, tmp_path):
+    # Planning run 50939525338 named raft--cpp-build on cuml's Python rows, the first upstream job in manifest order,
+    # though they wait for cuml's own C++ rows, which build only because raft's do.
+    row = KVIKIO_JAVA_JOB["matrix"]["include"][0]
+    history(store, KVIKIO_JAVA_JOB, row, current_record(tmp_path, KVIKIO_JAVA_JOB, row))
+    manifest = {"schema_version": 1, "jobs": [LOGGER_JOB, KVIKIO_JOB, KVIKIO_JAVA_JOB]}
+    _, _, outcomes, _ = run_plan(tmp_path, manifest)
+    java = [outcome for job, _, outcome in outcomes if job == KVIKIO_JAVA_JOB["id"]]
+    assert java == ["builds: upstream: kvikio--cpp-build 13.4.3, 3.12, amd64 builds"]

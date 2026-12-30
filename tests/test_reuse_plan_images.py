@@ -27,6 +27,7 @@ from test_reuse_plan import (  # noqa: E402
     RUN,
     TRAIN,
     changed,
+    cli_arguments,
     current_record,
     earlier_run,
     get,
@@ -42,6 +43,12 @@ IMAGE_JOB_ID = "ci-imgs--candidate-images"
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     return make_store(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def cli_store(monkeypatch):
+    # The plan runs on boto3 (s3_boto.py); here it runs on the fake AWS CLI store.
+    monkeypatch.setattr(reuse_plan, "Boto3S3", S3)
 
 
 def image_rows(*arches):
@@ -357,6 +364,20 @@ def test_an_image_record_that_is_not_the_rows_image_stops_the_plan_before_bindin
 def test_a_malformed_image_job_stops_the_plan(store, tmp_path, jobs, message):
     with pytest.raises(reuse_plan.PlanError, match=message):
         plan(tmp_path, {"schema_version": 1, "jobs": jobs})
+
+
+def test_cli_writes_the_image_map(store, tmp_path, cli_store):
+    for row in IMAGE_JOB["matrix"]["include"]:
+        index_image(store, tmp_path, row)
+    output, summary = tmp_path / "github-output", tmp_path / "summary.md"
+    assert reuse_plan.main(cli_arguments(tmp_path, MANIFEST, {}, output, summary)) == 0
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(outputs["image-map"]) == IMAGES
+    assert IMAGE_JOB_ID in json.loads(outputs["reused-jobs"])
+    (image_line,) = [line for line in summary.read_text().splitlines() if "| ci-imgs--candidate-images |" in line]
+    assert "image ci-conda · CUDA 13.4.3 · Python 3.12 · arch amd64" in image_line
+    run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
+    assert image_line.endswith(f"| reused from {run_link} |")
 
 
 def test_the_action_outputs_the_image_map_and_defaults_to_an_empty_given_map():

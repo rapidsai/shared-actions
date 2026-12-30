@@ -269,6 +269,44 @@ def cli(tmp_path, mode, *extra):
     ]
 
 
+def test_the_cli_plans_a_train_then_applies_its_plan(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(reuse_plan, "Boto3S3", S3)
+    earlier_run(store, tmp_path, skip_logger_arch="amd64")
+    plan_output = tmp_path / "reuse-plan.json"
+
+    reuse_plan.main(
+        cli(
+            tmp_path,
+            "train",
+            *("--run-id", PLANNING_RUN, "--run-attempt", "1", "--plan-output", str(plan_output)),
+            *("--image-map", json.dumps(IMAGES)),
+        )
+    )
+
+    assert json.loads(plan_output.read_text()) == get(store, PLAN_KEY)
+    train_summary = (tmp_path / "train-summary.md").read_text()
+    assert "Planned with this train, before its release run" in train_summary
+    assert (
+        "| rapids-logger--conda-cpp-build | 13.4.3, 3.12, amd64 | builds: no earlier build of this row |"
+        in train_summary
+    )
+
+    output = tmp_path / "github-output"
+    reuse_plan.main(
+        cli(
+            tmp_path,
+            "apply",
+            *("--run-id", RUN, "--run-attempt", "1", "--github-output", str(output)),
+            *("--image-map", json.dumps(IMAGES)),
+        )
+    )
+
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(outputs["matrices"])["rapids-logger--conda-cpp-build"] == {"include": rows("amd64")}
+    assert json.loads(outputs["reused-jobs"]) == []
+    assert f"Planned by Create/Update Train run {PLANNING_RUN}.1" in (tmp_path / "apply-summary.md").read_text()
+
+
 @pytest.mark.parametrize(
     ("mode", "missing"),
     [("train", "--run-id, --run-attempt, --plan-output"), ("apply", "--github-output"), ("run", "--image-map")],

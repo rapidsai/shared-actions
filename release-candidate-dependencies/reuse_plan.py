@@ -50,6 +50,8 @@ from row_key_inputs import build_inputs, image_inputs, image_key, image_refresh,
 from row_reuse import HEX64, S3, SAFE, Miss, _canonical, _completed, _json, _verify, bind_reuse, find_reuse
 from row_reuse_key import DEVELOPMENT_TOOLING
 from s3_boto import Boto3S3
+from train_references import TrainReferenceError, needed_repositories, select_references
+from train_references import catalog_records as train_catalog_records
 from upstream_selection import select_upstream
 
 _DIRECTORY = Path(__file__).resolve().parent
@@ -772,6 +774,8 @@ def plan(
     bound: dict[str, list[dict[str, Any]]] = {}
     reused: set[str] = set()
     missed_rows: dict[str, list[dict[str, str]]] = {}  # job -> its rows that build, for the jobs below it to name
+    # job -> its building rows that a check after their upstream finished may still reuse (decide-jobs)
+    open_rows: dict[str, list[dict[str, str]]] = {}
     matrices: dict[str, Any] = {}
     outcomes: list[tuple[str, str, str]] = []
     context = {
@@ -892,13 +896,25 @@ def plan(
             for job in wave:
                 missed = []
                 bound[job["id"]] = []
+                open_rows[job["id"]] = []
+                building = [upstream for upstream in upstream_of[job["id"]] if upstream not in reused]
                 position = {id(row): index for index, row in enumerate(job["matrix"]["include"])}
                 for row, future, cascaded in sorted(rows[job["id"]], key=lambda item: position[id(item[0])]):
                     if cascaded:
                         missed.append(row)
-                        cause, _ = future.result()
+                        cause, own_unchanged = future.result()
+                        # Still open only if every upstream row it may install from may itself be reused.
+                        still_open = own_unchanged and all(
+                            feeder in open_rows[upstream]
+                            for upstream in building
+                            for feeder in _feeders(
+                                row, missed_rows[upstream], jobs_by_id[upstream]["matrix"]["include"]
+                            )
+                        )
+                        if still_open:
+                            open_rows[job["id"]].append(row)
                         outcomes.append((job["id"], _label(row), f"builds: {cause}"))
-                        recorded.append(_decision(job, row, wave_number, f"builds: {cause}"))
+                        recorded.append(_decision(job, row, wave_number, f"builds: {cause}", may_reuse=still_open))
                         continue
                     references, outcome, hit = future.result()
                     if references is None:
@@ -929,11 +945,22 @@ def _decision(
     wave: int,
     outcome: str,
     hit: dict[str, Any] | None = None,
+    *,
+    may_reuse: bool = False,
 ) -> dict[str, Any]:
     decision = {"job": job["id"], "row": row, "wave": wave, "outcome": outcome}
     if hit:
         decision["hit"] = hit
+    if may_reuse:
+        # It builds only because an upstream row builds in this run; once that finished, its key may still hit.
+        decision["may_reuse"] = True
     return decision
+
+
+def decide_jobs(decisions: list[dict[str, Any]], every_job: list[dict[str, Any]]) -> list[str]:
+    """The jobs with a building row that ``--mode job`` may still reuse once its upstream jobs finished."""
+    open_jobs = {decision["job"] for decision in decisions if decision.get("may_reuse") is True}
+    return [job["id"] for job in every_job if job["id"] in open_jobs]
 
 
 def _decide_row(
@@ -1065,6 +1092,20 @@ def _image_waiting_row(
 def _own_cause(current: dict[str, Any], previous: dict[str, Any]) -> str | None:
     """The first input of the row's own that differs from an earlier build of it, ignoring its upstream packages."""
     return _cause(current, previous, skip_upstream=True)
+
+
+def _feeders(
+    row: dict[str, str], upstream_rows: list[dict[str, str]], every_row: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    """The rows of an upstream job whose packages this row may install: same arch, and same CUDA major unless the
+    upstream job builds none for this row's major (rapids-logger builds only CUDA 13 and serves both majors)."""
+    major = row["CUDA_VER"].split(".", 1)[0]
+    same_major = any(other["CUDA_VER"].split(".", 1)[0] == major for other in every_row)
+    return [
+        other
+        for other in upstream_rows
+        if other["ARCH"] == row["ARCH"] and (not same_major or other["CUDA_VER"].split(".", 1)[0] == major)
+    ]
 
 
 def tooling_in_keys(train: dict[str, Any]) -> bool:
@@ -1445,10 +1486,13 @@ def apply_plan(
     image_map: dict[str, str] | None = None,
     train_prefix: str = "train-state",
     content_prefix: str = "artifacts",
+    decisions: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str], list[tuple[str, str, str]], dict[str, str], dict[str, str]]:
     """Re-check and bind the train's newest reuse plan in this release run, wave by wave.
 
     ``image_map`` names images the manifest doesn't build, as for ``plan``; it must be the one the train was planned
+    with. Returns what ``plan`` returns, and the planning run; the plan's recorded decisions are appended to
+    ``decisions`` when given.
     """
     if not HEX64.fullmatch(train_sha256) or not run_id.isdigit() or not run_attempt.isdigit():
         raise PlanError("invalid train digest, run id or run attempt")
@@ -1477,6 +1521,8 @@ def apply_plan(
         if identity in decided:
             raise PlanError(f"{job['id']}: the reuse plan decides a row twice")
         decided[identity] = decision
+    if decisions is not None:
+        decisions.extend(decided.values())
     rows = [(job, row) for job in every_job for row in job["matrix"]["include"]]
     if len(decided) != len(rows):
         raise PlanError("the reuse plan does not decide every row of the release file")
@@ -1521,16 +1567,142 @@ def apply_plan(
     return matrices, reused, outcomes, image_map, {key: str(value) for key, value in planning_run.items()}
 
 
+def _run_catalog_records(
+    s3: S3,
+    *,
+    train_sha256: str,
+    run_id: str,
+    train_prefix: str,
+    workspace: Path,
+    train: dict[str, Any] | None = None,
+    target_unit: str = "",
+    family: str = "",
+) -> list[dict[str, Any]]:
+    """The catalog envelopes dependency setup reads in this run, chosen by the same code (train_references.py).
+
+    With ``train``, ``target_unit`` and ``family``, only the repositories a row of that unit may install from are read,
+    as setup reads them.
+    """
+    root = f"{train_prefix}/{train_sha256}/"
+    mirror = workspace / "run-references"
+    references, bindings = mirror / "references", mirror / "bindings"
+    references.mkdir(parents=True)
+    bindings.mkdir()
+    state = mirror / "scheduler-state.json"
+    state.write_bytes(s3.get(f"{root}scheduler-state.json") or b'{"workflow_runs":{}}\n')
+    binding_name = re.compile(rf"[A-Za-z0-9_.-]+/reuse-bindings/{re.escape(run_id)}/[A-Za-z0-9_-]+\.json\Z")
+    reference_name = re.compile(r"(?:[A-Za-z0-9_.-]+/)+bundle-reference\.[A-Za-z0-9_-]+\.json\Z")
+    downloads = []
+    for key in s3.keys(root):
+        relative = key.removeprefix(root)
+        if binding_name.fullmatch(relative):
+            downloads.append((key, bindings / relative))
+        elif reference_name.fullmatch(relative) and ".." not in relative.split("/"):
+            downloads.append((key, references / relative))
+    with ThreadPoolExecutor(max_workers=_workers()) as pool:
+        for (key, path), data in zip(downloads, pool.map(lambda item: s3.get(item[0]), downloads), strict=True):
+            if data is None:
+                raise PlanError(f"{key} disappeared while this run's references were read")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+    environment = {
+        **os.environ,
+        "GITHUB_RUN_ID": run_id,
+        "RELEASE_CANDIDATE_BUCKET": s3.bucket,
+        "RELEASE_CANDIDATE_TRAIN_PREFIX": train_prefix,
+        "RELEASE_CANDIDATE_TRAIN_SHA256": train_sha256,
+        "SCHEDULER_STATE": str(state),
+        "REUSE_BINDINGS": str(bindings),
+    }
+    repositories = needed_repositories(train, target_unit, family) if train is not None else None
+    try:
+        kept = select_references(references, repositories=repositories, environment=environment)
+        return train_catalog_records(references, kept, fetch=s3.get, environment=environment)
+    except TrainReferenceError as error:
+        raise PlanError(f"a train reference setup would refuse: {error}") from error
+
+
+def decide_job(
+    s3: S3,
+    manifest: Any,
+    job_id: str,
+    job_rows: Any,
+    *,
+    train_sha256: str,
+    run_id: str,
+    run_attempt: str,
+    image_map: dict[str, str],
+    workspace: Path,
+    train_prefix: str = "train-state",
+    content_prefix: str = "artifacts",
+) -> tuple[list[dict[str, str]], list[tuple[str, str, str]]]:
+    """Decide the rows of one job the run left to build, once every job it needs finished, before the job starts.
+
+    The plan cannot key a row whose upstream builds in this run. When those upstream jobs are done, this computes
+    each row's key from the catalogs dependency setup would read, exactly as the row's own check does, looks it up and
+    binds a hit, so a reusable row never starts its build container. Returns (the rows that build, outcomes).
+    """
+    if not HEX64.fullmatch(train_sha256) or not run_id.isdigit() or not run_attempt.isdigit():
+        raise PlanError("invalid train digest, run id or run attempt")
+    every_job = _validate_manifest(manifest)
+    job = next((candidate for candidate in every_job if candidate["id"] == job_id), None)
+    if job is None or job["family"] == "container":
+        raise PlanError(f"{job_id} is not a package job of the manifest")
+    include = job_rows.get("include") if isinstance(job_rows, dict) else None
+    if not isinstance(include, list) or not include or any(row not in job["matrix"]["include"] for row in include):
+        raise PlanError(f"{job_id}: the rows to decide must be a non-empty subset of its matrix")
+    train, train_path = _load_train(s3, train_prefix, train_sha256, workspace)
+    locks = _load_locks(s3, train_prefix, train_sha256, train)
+    _require_bound(s3, train_prefix, train_sha256, run_id, [job])
+    records = _run_catalog_records(
+        s3,
+        train_sha256=train_sha256,
+        run_id=run_id,
+        train_prefix=train_prefix,
+        workspace=workspace,
+        train=train,
+        target_unit=job["unit"],
+        family=job["family"],
+    )
+    build = build_inputs(train, _source_inputs(train_path, job["unit"], workspace))
+    context = {
+        "train_sha256": train_sha256,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "train_prefix": train_prefix,
+        "content_prefix": content_prefix,
+    }
+    missed, outcomes = [], []
+    with ThreadPoolExecutor(max_workers=_workers()) as pool:
+        futures = [
+            (
+                row,
+                pool.submit(_decide_row, s3, job, row, train, build, locks, records, image_map, workspace, context),
+            )
+            for row in include
+        ]
+        for row, future in futures:
+            references, outcome, _ = future.result()
+            if references is None:
+                missed.append(row)
+                outcome = f"builds: {outcome}"
+            outcomes.append((job["id"], _label(row), outcome))
+    return missed, outcomes
+
+
 def main(argv: list[str] | None = None) -> int:
     """Plan the run, plan a train or apply a train's plan, and write the outputs and summary."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("run", "train", "apply"),
+        choices=("run", "train", "apply", "job"),
         default="run",
         help="run: decide every row in this release run; train: plan a train before its run and record the plan; "
-        "apply: re-check and bind the train's recorded plan in this release run.",
+        "apply: re-check and bind the train's recorded plan in this release run; job: decide the rows of --job the "
+        "run left to build (--rows), once the jobs it needs finished.",
     )
+    parser.add_argument("--job", help="--mode job: the manifest job whose rows to decide.")
+    parser.add_argument("--rows", help='--mode job: JSON matrix ({"include": [...]}) of the rows to decide.')
     for name in ("manifest", "train-sha256", "bucket"):
         parser.add_argument(f"--{name}", required=True)
     for name in ("image-map", "run-id", "run-attempt", "github-output", "plan-output"):
@@ -1545,6 +1717,7 @@ def main(argv: list[str] | None = None) -> int:
         "run": ("image_map", "run_id", "run_attempt", "github_output"),
         "train": ("run_id", "run_attempt", "plan_output"),
         "apply": ("run_id", "run_attempt", "github_output"),
+        "job": ("job", "rows", "run_id", "run_attempt", "github_output"),
     }[args.mode]
     missing = [f"--{name.replace('_', '-')}" for name in needed if getattr(args, name) is None]
     if missing:
@@ -1554,6 +1727,7 @@ def main(argv: list[str] | None = None) -> int:
     runs_url = f"{args.server_url}/{args.repository}/actions/runs"
     prefixes = {"train_prefix": args.train_prefix, "content_prefix": args.content_prefix}
     note = ""
+    decisions: list[dict[str, Any]] = []
     try:
         manifest = json.loads(Path(args.manifest).read_text())
         given_map = json.loads(args.image_map) if args.image_map else {}
@@ -1580,6 +1754,24 @@ def main(argv: list[str] | None = None) -> int:
                     "Planned with this train, before its release run; the run re-checks every reused row and binds "
                     "it. A row that builds can still be reused by its own check once its upstream finishes."
                 )
+            elif args.mode == "job":
+                missed, outcomes = decide_job(
+                    store,
+                    manifest,
+                    args.job,
+                    json.loads(args.rows),
+                    train_sha256=args.train_sha256,
+                    run_id=args.run_id,
+                    run_attempt=args.run_attempt,
+                    image_map=given_map,
+                    workspace=Path(workspace),
+                    **prefixes,
+                )
+                reused_jobs = [] if missed else [args.job]
+                note = (
+                    f"Decided after the jobs {args.job} needs finished, before it started: a reused row never starts "
+                    "its build container."
+                )
             elif args.mode == "apply":
                 matrices, reused_jobs, outcomes, image_map, planning = apply_plan(
                     store,
@@ -1589,6 +1781,7 @@ def main(argv: list[str] | None = None) -> int:
                     run_attempt=args.run_attempt,
                     workspace=Path(workspace),
                     image_map=given_map,
+                    decisions=decisions,
                     **prefixes,
                 )
                 note = (
@@ -1604,16 +1797,24 @@ def main(argv: list[str] | None = None) -> int:
                     run_attempt=args.run_attempt,
                     image_map=given_map,
                     workspace=Path(workspace),
+                    decisions=decisions,
                     **prefixes,
                 )
     except (PlanError, ValueError, json.JSONDecodeError, BotoCoreError, ClientError) as error:
         raise SystemExit(f"reuse plan failed: {error}") from error
     if args.mode == "train":
         Path(args.plan_output).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    elif args.mode == "job":
+        with Path(args.github_output).open("a") as output:
+            output.write(f"matrix={json.dumps({'include': missed}, sort_keys=True, separators=(',', ':'))}\n")
+            output.write(f"build={'true' if missed else 'false'}\n")
+    else:
         with Path(args.github_output).open("a") as output:
             output.write(f"matrices={json.dumps(matrices, sort_keys=True, separators=(',', ':'))}\n")
             output.write(f"reused-jobs={json.dumps(reused_jobs, separators=(',', ':'))}\n")
             output.write(f"image-map={json.dumps(image_map, sort_keys=True, separators=(',', ':'))}\n")
+            open_jobs = decide_jobs(decisions, _validate_manifest(manifest))
+            output.write(f"decide-jobs={json.dumps(open_jobs, separators=(',', ':'))}\n")
     with Path(args.summary).open("a") as summary:
         summary.write(
             _summary(

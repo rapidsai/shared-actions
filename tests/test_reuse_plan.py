@@ -557,6 +557,23 @@ def cli_store(monkeypatch):
     monkeypatch.setattr(reuse_plan, "Boto3S3", S3)
 
 
+def test_cli_writes_the_outputs_and_the_summary(store, tmp_path, cli_store, capsys):
+    earlier_run(store, tmp_path, skip_logger_arch="amd64")
+    output, summary = tmp_path / "github-output", tmp_path / "summary.md"
+    assert reuse_plan.main(cli_arguments(tmp_path, MANIFEST, IMAGES, output, summary)) == 0
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(outputs["reused-jobs"]) == []
+    assert json.loads(outputs["matrices"])["rapids-logger--conda-cpp-build"] == {"include": rows("amd64")}
+    table = summary.read_text()
+    # A run is a link to that run attempt, not a bare number.
+    run_link = "[run 400.1](https://github.com/rapidsai/release-tracking/actions/runs/400/attempts/1)"
+    row = "| rapids-logger--conda-cpp-build | 1 | CUDA 13.4.3 · Python 3.12 · arch"
+    assert f"{row} arm64 | reused from {run_link} |" in table
+    assert f"{row} amd64 | build |" in table
+    assert "| no earlier build of this row |" in table
+    assert "reuse key" in capsys.readouterr().out
+
+
 def test_cli_fails_closed_on_a_bad_plan(store, tmp_path, cli_store):
     output = tmp_path / "github-output"
     arguments = cli_arguments(tmp_path, {"schema_version": 1, "jobs": []}, {}, output, tmp_path / "summary.md")
@@ -656,6 +673,45 @@ def test_the_action_step_runs_the_plan_with_every_input(tmp_path):
         "--repository": "rapidsai/release-tracking",
     }
     assert json.loads((tmp_path / "manifest-seen.json").read_text()) == MANIFEST
+
+
+def test_the_action_step_passes_the_job_and_its_rows_in_job_mode(tmp_path):
+    import yaml
+
+    step = next(step for step in yaml.safe_load(ACTION.read_text())["runs"]["steps"] if step.get("id") == "plan")
+    recorded = tmp_path / "argv.json"
+    interpreter = tmp_path / "python"
+    interpreter.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {recorded}\n")
+    interpreter.chmod(0o755)
+    environment = {
+        "PATH": os.environ["PATH"],
+        "ACTION_PATH": str(ACTION.parent),
+        "MODE": "job",
+        "JOB": "kvikio--cpp-build",
+        "ROWS": json.dumps({"include": rows("arm64")}),
+        "MANIFEST": json.dumps(MANIFEST),
+        "MANIFEST_FILE": "",
+        "IMAGE_MAP": json.dumps(IMAGES),
+        "TRAIN_SHA256": CURRENT,
+        "BUCKET": "candidate-store",
+        "TRAIN_PREFIX": "train-state",
+        "CONTENT_PREFIX": "artifacts",
+        "GITHUB_RUN_ID": RUN,
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "REUSE_PLAN_PYTHON": str(interpreter),
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_REPOSITORY": "rapidsai/release-tracking",
+    }
+    result = subprocess.run(
+        ["/bin/bash", "-c", step["run"]], env=environment, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    flags = dict(zip(*[iter(recorded.read_text().splitlines()[2:])] * 2, strict=True))
+    assert flags["--mode"] == "job"
+    assert flags["--job"] == "kvikio--cpp-build"
+    assert json.loads(flags["--rows"]) == {"include": rows("arm64")}
 
 
 class BarrierS3(S3):
@@ -1023,6 +1079,53 @@ def test_switching_the_development_setting_is_named_as_a_tooling_change():
     previous = {"implementation_revisions": {"shared-actions": "4" * 40}}
     assert reuse_plan._cause(current, previous) == "tooling: development keys switched on"
     assert reuse_plan._cause(previous, current) == "tooling: development keys switched off"
+
+
+def test_the_action_caches_its_environment_by_python_and_pinned_requirements(tmp_path):
+    import yaml
+
+    steps = yaml.safe_load(ACTION.read_text())["runs"]["steps"]
+    naming = next(step for step in steps if step.get("id") == "environment")
+    cache = next(step for step in steps if step.get("id") == "cache")
+    install = next(step for step in steps if step.get("id") == "install")
+    assert cache["uses"] == "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    assert cache["with"] == {
+        "path": "${{ steps.environment.outputs.path }}",
+        "key": "${{ steps.environment.outputs.key }}",
+    }
+    assert install["env"]["CACHE_HIT"] == "${{ steps.cache.outputs.cache-hit }}"
+    # A restored environment is checked against the pinned requirements before the plan runs on it.
+    assert "--no-index --dry-run" in install["run"]
+
+    def name(requirements: str, mode: str = "run"):
+        action = tmp_path / requirements
+        action.mkdir()
+        (action / "requirements.txt").write_text(requirements)
+        output = tmp_path / f"{requirements}-output"
+        environment = {
+            "PATH": os.environ["PATH"],
+            "ACTION_PATH": str(action),
+            "MODE": mode,
+            "RUNNER_TEMP": str(tmp_path),
+            "RUNNER_OS": "Linux",
+            "RUNNER_ARCH": "X64",
+            "GITHUB_OUTPUT": str(output),
+        }
+        result = subprocess.run(
+            ["/bin/bash", "-c", naming["run"]], env=environment, capture_output=True, text=True, check=False
+        )
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return result, outputs
+
+    result, first = name("a")
+    assert result.returncode == 0, result.stderr
+    assert first["path"] == f"{tmp_path}/candidate-reuse-plan-venv"
+    assert first["key"].startswith("candidate-reuse-plan-venv-v1-Linux-X64-")
+    _, second = name("b")
+    assert first["key"] != second["key"]
+    result, outputs = name("c", mode="later")
+    assert result.returncode != 0 and "must be run, apply or job" in result.stderr
+    assert outputs == {}
 
 
 def _run_plan_step(tmp_path, **overrides):

@@ -111,3 +111,9 @@ def test_put_once_accepts_the_same_bytes_already_there_and_refuses_others(store)
     s3.put_once("k", b"data")
     with pytest.raises(SystemExit, match="already exists with different content"):
         s3.put_once("k", b"data")
+
+
+def test_the_plan_uses_the_boto3_store():
+    plan = (Path(__file__).parents[1] / "release-candidate-dependencies" / "reuse_plan.py").read_text()
+    assert "from s3_boto import Boto3S3" in plan
+    assert "store = Boto3S3(args.bucket)" in plan

@@ -97,6 +97,13 @@ whose file names match (plain names, no directory part) into `<dir>`, each check
 run's artifact index recorded. A docker image row uses it to recover its image record, so the job that assembles
 the multi-arch index reads the same record whether the row built or was reused.
 
+The `candidate-reuse-plan` action decides every package row of a release run
+before any build job starts, with the same modules, so it computes the same
+keys. It binds the rows an earlier complete run can supply and outputs each
+job's matrix of rows that must build. A job is decided only when every job it
+needs was reused in full; otherwise its rows build, and each row's own reuse
+check can still reuse it once its upstream finished.
+
 CMake never downloads rapids-cmake in a candidate build. Create/Update Train runs
 `stage-rapids-cmake.sh` once per train: it fetches the train's pinned commit with
 git (retried), checks it, and stores a reproducible tarball at

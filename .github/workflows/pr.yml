@@ -65,3 +65,15 @@ jobs:
             and .entries[0].path == "package.tar.gz"
             and .entries[0].sbom_kind == "generated-identity"
           ' release-catalog-smoke/release-catalog-entries.json >/dev/null
+
+  test-python-actions:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Test the actions' Python code
+        run: ./ci/run_python_tests.sh

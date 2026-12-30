@@ -1,5 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 _ACTION = Path(__file__).parents[1] / "release-candidate-dependencies"
 _INDEXER = _ACTION / "index-conda-channel.sh"
+_DOWNLOADER = _ACTION / "download-from-candidate.sh"
 
 _RECORDING_CONDA = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"${CALL_LOG}"
@@ -50,3 +52,11 @@ def test_candidate_channel_is_indexed_by_one_worker(tmp_path, tool, script, expe
     calls = _index(tmp_path, tool, script)
     if calls != [expected]:
         pytest.fail(f"candidate channel indexer ran {calls}, expected [{expected!r}]")
+
+
+def test_same_run_downloader_indexes_with_one_worker():
+    # The downloader is copied into a standalone wrapper, so it cannot call index-conda-channel.sh.
+    calls = re.findall(r"^\s*conda index\b.*$", _DOWNLOADER.read_text(), flags=re.MULTILINE)
+
+    if calls != ['  conda index --threads 1 "${destination}" >&2']:
+        pytest.fail(f"same-run downloader indexes with {calls}")

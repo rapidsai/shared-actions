@@ -73,6 +73,31 @@ diff -u \
   "${example_directory}/${example_provenance_path}" \
   "${canonical_bundle_directory}/${example_provenance_path}"
 
+# A train may pin the reviewed action from an explicitly named fork. The
+# generated catalog producer and CycloneDX tool identity use that exact owner,
+# while a different executing owner is rejected.
+fork_bundle_directory="${temporary_directory}/fork-bundle"
+mkdir -p "${fork_bundle_directory}"
+cp "${bundle_directory}/cuvs-java-26.08.0.jar" "${fork_bundle_directory}/"
+cp "${bundle_directory}/cuvs-java-package-identity.json" "${fork_bundle_directory}/"
+RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES='{"gha-tools":"rapidsai/gha-tools","shared-actions":"msarahan/shared-actions","shared-workflows":"rapidsai/shared-workflows"}' \
+RELEASE_CANDIDATE_CATALOG_SHARED_ACTIONS_REPOSITORY="msarahan/shared-actions" \
+RELEASE_ARTIFACT_DIRECTORY="${fork_bundle_directory}" \
+"${repository_root}/release-catalog/materialize.sh"
+fork_entries_path="${fork_bundle_directory}/release-catalog-entries.json"
+jq -e '.producer == "msarahan/shared-actions/release-catalog" and (.entries | length == 1)' \
+  "${fork_entries_path}" >/dev/null
+fork_sbom_path="$(jq -r '.entries[0].sbom' "${fork_entries_path}")"
+jq -e '.metadata.tools.components[0].group == "msarahan" and .metadata.tools.components[0].name == "shared-actions/release-catalog"' \
+  "${fork_bundle_directory}/${fork_sbom_path}" >/dev/null
+if RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES='{"gha-tools":"rapidsai/gha-tools","shared-actions":"msarahan/shared-actions","shared-workflows":"rapidsai/shared-workflows"}' \
+  RELEASE_CANDIDATE_CATALOG_SHARED_ACTIONS_REPOSITORY="rapidsai/shared-actions" \
+  RELEASE_ARTIFACT_DIRECTORY="${fork_bundle_directory}" \
+  "${repository_root}/release-catalog/materialize.sh" >/dev/null 2>&1; then
+  echo "catalog materializer accepted an owner that differs from the frozen train" >&2
+  exit 1
+fi
+
 isolated_companion_directory="${temporary_directory}/isolated-companion"
 mkdir -p "${isolated_companion_directory}"
 cp "${entries_path}" "${isolated_companion_directory}/"
@@ -239,3 +264,57 @@ if GITHUB_RUN_ID="not-an-integer" \
 fi
 grep -Fx '[materialize.sh] Error: GITHUB_RUN_ID must be a positive integer' \
   "${temporary_directory}/invalid-run-id.error"
+
+# A train-generated run executes in the train repository but builds a producer.
+# The catalog must name the producer, not the repository that runs the job.
+producer_bundle="${temporary_directory}/producer-bundle"
+mkdir -p "${producer_bundle}"
+cp "${bundle_directory}/cuvs-java-26.08.0.jar" "${bundle_directory}/cuvs-java-package-identity.json" "${producer_bundle}/"
+GITHUB_REPOSITORY="rapidsai/release-tracking" \
+  GITHUB_WORKFLOW_REF="rapidsai/release-tracking/.github/workflows/candidate-build.yml@refs/heads/candidate-build-26.08" \
+  RELEASE_CANDIDATE_PRODUCER_REPOSITORY="NVIDIA/cuvs" \
+  RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+  RELEASE_ARTIFACT_DIRECTORY="${producer_bundle}" \
+  "${repository_root}/release-catalog/materialize.sh"
+jq -e '.source.repository == "NVIDIA/cuvs"' "$(realpath "${producer_bundle}")/release-catalog-entries.json" >/dev/null
+
+if RELEASE_CANDIDATE_PRODUCER_REPOSITORY="cuvs" \
+  "${repository_root}/release-catalog/materialize.sh" 2>"${temporary_directory}/invalid-producer.error"; then
+  echo "materialize.sh unexpectedly accepted an invalid producer repository" >&2
+  exit 1
+fi
+grep -Fx '[materialize.sh] Error: GITHUB_REPOSITORY must have owner/repository form' \
+  "${temporary_directory}/invalid-producer.error"
+
+# A release-file build row names its job, so release tooling can check that
+# every planned row (job, arch, CUDA, Python) produced catalog entries.
+row_bundle="${temporary_directory}/row-bundle"
+mkdir -p "${row_bundle}"
+cp "${bundle_directory}/cuvs-java-26.08.0.jar" "${bundle_directory}/cuvs-java-package-identity.json" "${row_bundle}/"
+RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+  RELEASE_ARTIFACT_DIRECTORY="${row_bundle}" \
+  RELEASE_CANDIDATE_JOB="cuvs--java-build" \
+  RELEASE_CANDIDATE_MATRIX_ARCH="amd64" \
+  RELEASE_CANDIDATE_MATRIX_CUDA_VERSION="12.9.2" \
+  RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION="3.12" \
+  "${repository_root}/release-catalog/materialize.sh"
+jq -e '
+  .source.job == "cuvs--java-build"
+  and .source.matrix == {arch: "amd64", cuda_version: "12.9.2", python_version: "3.12"}
+' "$(realpath "${row_bundle}")/release-catalog-entries.json" >/dev/null
+
+# Without a job the field is absent, as before.
+jq -e '.source | has("job") | not' "${entries_path}" >/dev/null
+
+# A job key that is not a release-file <project>--<job> name is rejected.
+for bad_job in "cuvs" "Cuvs--Build" "cuvs--build/x" "--build" $'cuvs--build\nx'; do
+  if RELEASE_ARTIFACTS="$(jq -cn '[{path: "cuvs-java-*.jar", package_identity_file: "cuvs-java-package-identity.json"}]')" \
+    RELEASE_ARTIFACT_DIRECTORY="${row_bundle}" \
+    RELEASE_CANDIDATE_JOB="${bad_job}" \
+    "${repository_root}/release-catalog/materialize.sh" 2>"${temporary_directory}/invalid-job.error"; then
+    echo "materialize.sh unexpectedly accepted job key ${bad_job@Q}" >&2
+    exit 1
+  fi
+  grep -Fx '[materialize.sh] Error: RELEASE_CANDIDATE_JOB must be a release-file job key such as project--job-name' \
+    "${temporary_directory}/invalid-job.error"
+done

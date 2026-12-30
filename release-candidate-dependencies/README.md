@@ -57,6 +57,37 @@ A binding that names a run without such a record fails the build. So does an
 artifact that is both reused and built in one run. References from the
 repository's bound run work as before.
 
+A row's reuse key covers everything that decides its output: the producer
+commit, the row (unit, family, arch, CUDA, Python), the release entrypoint and
+the release file's static `with:` values for its job (`row-identity`), the
+train's tooling, its build inputs (`row_key_inputs.py`, including the train's
+release version and frozen package version maps the row's packages are stamped
+from, so a train that changes only versions rebuilds), the upstream packages
+it installs (`upstream_selection.py`, by their catalog sha256, which setup
+checks every download against) and its runtime image. Nothing bound to one run
+or one train is in it.
+
+A package row's key holds the lock records it can read, not the digest of the
+train's whole locks receipt (`row_key_inputs.py row-locks`): the bootstrap tool
+packages, its repository's Conda build and host locks for its platform and CUDA
+version (Conda rows), and its wheel lock (wheel rows, and Maven rows with a
+Python). Relocking a train keeps a row's key unless one of those records
+changed. Setup passes the sections it actually read and fails if the row's
+family does not cover one; the reuse plan reads the train's staged receipt and
+checks it against the train's digest before computing the same records.
+
+A rapidsai/docker image row (`container:rapids-docker`) runs in no candidate image: it is built on the runner from
+the train's conda packages and the frozen `integration` source. Such a row passes its matrix row as `row-matrix`
+and is keyed from that row, the producer commit, its build, the train's tooling, its build inputs (which must name
+the frozen `integration`, `dependency-file-generator` and `rapids-metadata` sources) and the conda packages it
+installs. A row without a matrix row, or a train that records none of those inputs, is an error rather than a key
+that ignores them; `row-matrix` is refused for every other row.
+
+After a hit, `candidate-row-reuse --fetch-payloads <pattern>... --into <dir>` copies the reused artifacts' payloads
+whose file names match (plain names, no directory part) into `<dir>`, each checked against the checksum the earlier
+run's artifact index recorded. A docker image row uses it to recover its image record, so the job that assembles
+the multi-arch index reads the same record whether the row built or was reused.
+
 CMake never downloads rapids-cmake in a candidate build. Create/Update Train runs
 `stage-rapids-cmake.sh` once per train: it fetches the train's pinned commit with
 git (retried), checks it, and stores a reproducible tarball at

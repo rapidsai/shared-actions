@@ -444,6 +444,89 @@ python3 "${script_directory}/download_upstream.py" \
 # plan uses.
 python3 "${script_directory}/row_key_inputs.py" upstream --selected "${selected}" >"${upstream_inputs}"
 
+# The row's reuse key, computed once here from exactly the inputs above, the
+# train's tooling and the image the row runs in (RELEASE_CANDIDATE_RUNTIME_IMAGE,
+# exported by the release entrypoint's image check) and the build the row runs
+# (row-entrypoint and row-identity). Its upload files the row
+# under this key, and an in-row reuse check looks it up. A row without a
+# digest-pinned candidate image gets no key and is never indexed or reused.
+#
+# A candidate CI image row (RELEASE_CANDIDATE_IMAGE_ROW, its matrix row) is keyed
+# from its image inputs instead: its base images by digest from the train, the
+# refresh generation, the build policy and the tooling repositories
+# (plans/per-row-reuse.md, 4a). A train that records no base digests gives it no key.
+row_reuse_key_file="${workspace}/row-reuse-key.json"
+key_build_inputs="${candidate_build_inputs}"
+image_row="${RELEASE_CANDIDATE_IMAGE_ROW:-}"
+if [[ -n "${image_row}" ]]; then
+  if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" ]]; then
+    echo "an image row is given only for a container row" >&2
+    exit 1
+  fi
+  key_build_inputs="${workspace}/image-key-inputs.json"
+  python3 "${script_directory}/row_key_inputs.py" image-inputs \
+    --train "${workspace}/release-train.json" --image-row "${image_row}" >"${key_build_inputs}"
+fi
+# A package row's key holds the lock records it reads, not the train's whole
+# locks receipt (release run 49716246251 rebuilt every row after a relock that
+# changed none of most rows' locks). row_key_inputs.py chooses them from the row
+# alone, as the reuse plan does; the reads below are what this setup actually
+# read, and one the row's family doesn't cover fails instead of going unkeyed.
+row_locks_file=""
+if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" && -n "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" ]]; then
+  row_lock_reads=()
+  if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
+    row_lock_reads+=(--reads bootstrap_conda)
+    if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" ]]; then
+      row_lock_reads+=(--reads conda)
+    fi
+  fi
+  if [[ -n "${wheel_constraint}" ]]; then
+    row_lock_reads+=(--reads wheel)
+  fi
+  row_locks_file="${workspace}/row-locks.json"
+  python3 "${script_directory}/row_key_inputs.py" row-locks \
+    --locks "${lock_source}" \
+    --repository "${producer_repository}" \
+    --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+    --arch "${RELEASE_CANDIDATE_ARCH}" \
+    --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
+    --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
+    "${row_lock_reads[@]}" >"${row_locks_file}"
+elif [[ -n "${RELEASE_CANDIDATE_ROW_MATRIX:-}" && -n "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" ]]; then
+  # A runner-built docker row holds its own image locks the same way, not the receipt's digest (release run
+  # 51140599647 rebuilt all four docker rows when only the lock index's solve-cache record had changed).
+  row_locks_file="${workspace}/row-locks.json"
+  python3 "${script_directory}/row_key_inputs.py" image-locks \
+    --locks "${lock_source}" \
+    --arch "${RELEASE_CANDIDATE_ARCH}" \
+    --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
+    --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" >"${row_locks_file}"
+fi
+row_reuse_key=""
+if [[ -s "${key_build_inputs}" ]]; then
+  row_reuse_key="$(python3 "${script_directory}/row_reuse_key.py" \
+    --producer-repository "${producer_repository}" \
+    --producer-sha "${producer_sha}" \
+    --unit "${candidate_unit_id}" \
+    --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
+    --arch "${RELEASE_CANDIDATE_ARCH}" \
+    --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
+    --python-version "${RELEASE_CANDIDATE_PYTHON_VERSION:-}" \
+    --implementation-revisions "${build_implementation_revisions}" \
+    --runtime-image "${RELEASE_CANDIDATE_RUNTIME_IMAGE:-}" \
+    --row-entrypoint "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}" \
+    --row-identity "${RELEASE_CANDIDATE_ROW_IDENTITY:-}" \
+    --image-row "${image_row}" \
+    --row-matrix "${RELEASE_CANDIDATE_ROW_MATRIX:-}" \
+    --build-inputs "${key_build_inputs}" \
+    --upstream-inputs "${upstream_inputs}" \
+    ${row_locks_file:+--row-locks "${row_locks_file}"} \
+    --output "${row_reuse_key_file}")"
+else
+  echo "no reuse key: the release train records no base image digests for this image" >&2
+fi
+
 index_candidate_conda_channel() {
   bash "${script_directory}/index-conda-channel.sh" "${channel}"
 }
@@ -582,6 +665,23 @@ chmod +x "${tools}/rapids-download-from-github"
 # The downloader runs later, outside this action; give it the reference checks.
 mkdir -p "${tools}/candidate-helpers"
 cp "${script_directory}/reference-binding.sh" "${script_directory}/catalog-bundle-key.sh" "${tools}/candidate-helpers/"
+
+# A row with a reuse key can take its artifacts from an earlier complete run
+# instead of building them; the release entrypoints run this right after setup
+# and skip their build steps on a hit (row_reuse.py).
+if [[ -n "${row_reuse_key}" ]]; then
+  cp "${script_directory}/row_reuse.py" "${tools}/candidate-helpers/"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    printf 'exec python3 %q' "${tools}/candidate-helpers/row_reuse.py"
+    printf ' --key %q --key-file %q' "${row_reuse_key}" "${row_reuse_key_file}"
+    printf ' --repository %q --train-sha256 %q' "${producer_repository}" "${RELEASE_CANDIDATE_TRAIN_SHA256}"
+    printf ' --bucket %q --train-prefix %q' "${RELEASE_CANDIDATE_BUCKET}" "${RELEASE_CANDIDATE_TRAIN_PREFIX}"
+    # shellcheck disable=SC2016 # expanded by the wrapper when it runs, not here
+    printf ' --run-id "${GITHUB_RUN_ID:?}" --run-attempt "${GITHUB_RUN_ATTEMPT:?}" --github-output "${GITHUB_OUTPUT:?}" "$@"\n'
+  } >"${tools}/candidate-row-reuse"
+  chmod +x "${tools}/candidate-row-reuse"
+fi
 
 # Not every release unit uses CMake.  When it does, shadow `cmake` so the
 # repository's existing RAPIDS.cmake bootstrap receives the train-locked
@@ -763,6 +863,10 @@ fi
   printf 'PIP_FIND_LINKS=%s\n' "${wheelhouse}${PIP_FIND_LINKS:+ ${PIP_FIND_LINKS}}"
   printf 'UV_FIND_LINKS=%s\n' "${wheelhouse}${UV_FIND_LINKS:+,${UV_FIND_LINKS}}"
   printf 'RELEASE_CANDIDATE_SAME_RUN_INPUTS=%s\n' "${same_run_inputs}"
+  if [[ -n "${row_reuse_key}" ]]; then
+    printf 'RELEASE_CANDIDATE_ROW_REUSE_KEY=%s\n' "${row_reuse_key}"
+    printf 'RELEASE_CANDIDATE_ROW_REUSE_KEY_FILE=%s\n' "${row_reuse_key_file}"
+  fi
 } >>"${GITHUB_ENV}"
 printf '%s\n' "${gha_tools_directory}/tools" >>"${GITHUB_PATH}"
 printf '%s\n' "${tools}" >>"${GITHUB_PATH}"

@@ -212,6 +212,16 @@ def test_a_package_row_that_names_no_build_needs_no_row_locks(tmp_path):
     assert not output.exists()
 
 
+def test_candidate_setup_passes_the_rows_locks_from_what_it_read():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    locks = setup.index('row_key_inputs.py" row-locks')
+    assert setup.index('wheel_constraint="$(bash') < locks < setup.index('row_reuse_key.py" \\')
+    assert '--locks "${lock_source}"' in setup[locks:]
+    assert '${row_locks_file:+--row-locks "${row_locks_file}"}' in setup
+    for read in ("--reads bootstrap_conda", "--reads conda", "--reads wheel"):
+        assert read in setup[:locks]
+
+
 def test_identity_key_order_does_not_change_the_key(tmp_path):
     reordered = dict(reversed(list(ROW_IDENTITY.items())))
     assert key(tmp_path, "base") == key(tmp_path, "reordered", **{"row-identity": json.dumps(reordered)})
@@ -275,6 +285,21 @@ def test_malformed_inputs_fail(tmp_path, overrides):
     result, output = compute(tmp_path, **overrides)
     assert result.returncode != 0
     assert not output.exists()
+
+
+def test_candidate_setup_computes_and_exports_the_key_after_upstream_inputs():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    computed = setup.index('python3 "${script_directory}/row_reuse_key.py"')
+    assert setup.index('row_key_inputs.py" upstream --selected "${selected}" >"${upstream_inputs}"') < computed
+    assert setup.index('row_key_inputs.py" build-inputs') < computed
+    assert '--runtime-image "${RELEASE_CANDIDATE_RUNTIME_IMAGE:-}"' in setup
+    assert "printf 'RELEASE_CANDIDATE_ROW_REUSE_KEY=%s\\n'" in setup
+    assert '--row-entrypoint "${RELEASE_CANDIDATE_ROW_ENTRYPOINT:-}"' in setup
+    assert '--row-identity "${RELEASE_CANDIDATE_ROW_IDENTITY:-}"' in setup
+    action = (Path(__file__).parents[1] / "release-candidate-dependencies" / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_ROW_ENTRYPOINT: ${{ inputs.row-entrypoint }}" in action
+    assert "RELEASE_CANDIDATE_ROW_IDENTITY: ${{ inputs.row-identity }}" in action
+    assert "row-inputs" not in action
 
 
 def development_inputs():
@@ -452,6 +477,15 @@ def test_a_ci_image_row_refuses_row_locks(tmp_path, compute_row):
     assert result.returncode != 0
     assert "row locks" in result.stderr
     assert not output.exists()
+
+
+def test_setup_keys_an_image_row_from_its_image_inputs():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    assert 'row_key_inputs.py" image-inputs' in setup
+    assert '--image-row "${image_row}"' in setup
+    assert '--build-inputs "${key_build_inputs}"' in setup
+    action = (Path(__file__).parents[1] / "release-candidate-dependencies" / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_IMAGE_ROW: ${{ inputs.image-row }}" in action
 
 
 # A rapidsai/docker image row (container:rapids-docker): built on the runner from the train's conda packages and the
@@ -656,3 +690,22 @@ def test_a_docker_row_that_names_no_build_gets_no_key(tmp_path):
 def test_a_row_matrix_is_refused_outside_a_runner_built_container_row(tmp_path, unit):
     result, _ = compute(tmp_path, **{"row-matrix": json.dumps(DOCKER_ROW), "unit": unit})
     assert result.returncode != 0
+
+
+def test_candidate_setup_passes_the_row_matrix_to_the_key():
+    root = Path(__file__).parents[1] / "release-candidate-dependencies"
+    assert '--row-matrix "${RELEASE_CANDIDATE_ROW_MATRIX:-}"' in (root / "setup.sh").read_text()
+    action = (root / "action.yml").read_text()
+    assert "RELEASE_CANDIDATE_ROW_MATRIX: ${{ inputs.row-matrix }}" in action
+    assert "\n  row-matrix:\n" in action
+
+
+def test_candidate_setup_keys_a_docker_row_on_its_image_locks():
+    setup = (Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh").read_text()
+    branch = setup[setup.index('elif [[ -n "${RELEASE_CANDIDATE_ROW_MATRIX:-}"') :]
+    branch = branch[: branch.index("\nfi\n")]
+    assert 'row_key_inputs.py" image-locks' in branch
+    assert '--locks "${lock_source}"' in branch
+    for argument in ("--arch", "--cuda-version", "--python-version"):
+        assert argument in branch
+    assert '>"${row_locks_file}"' in branch

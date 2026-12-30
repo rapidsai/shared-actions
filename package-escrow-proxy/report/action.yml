@@ -1,0 +1,62 @@
+name: Report what the job took from the package escrow
+description: >-
+  Record the escrow proxy's request log as one JSON record for this job (report.py) and upload it as a
+  package-escrow-report-* artifact, which the run's verify job aggregates into one summary
+  (package-escrow-proxy/summarize). Adds no annotation or step summary of its own. Does nothing in a job that never
+  started the proxy (package-escrow-proxy or release-candidate-dependencies with the escrow inputs), so it can run
+  unconditionally, typically with if: always(). Fails when the proxy started but left no request log, and when the
+  caller does not name its row: the aggregate refuses two records of one attempt for the same row.
+
+inputs:
+  job:
+    description: The row's job in the release file (project--job-name).
+    required: true
+  artifact-family:
+    description: The row's artifact family (conda, wheel, maven or container).
+    required: true
+  cuda-version:
+    description: The row's CUDA version, when its matrix has one.
+    required: false
+    default: ""
+  python-version:
+    description: The row's Python version, when its matrix has one.
+    required: false
+    default: ""
+  arch:
+    description: The row's architecture, when its matrix has one.
+    required: false
+    default: ""
+  image:
+    description: Anything else that tells this row from the job's other rows (an image variant, an OS).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Record the escrow requests
+      id: record
+      if: env.PACKAGE_ESCROW_REQUEST_LOG != ''
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RELEASE_CANDIDATE_JOB: ${{ inputs.job }}
+        RELEASE_CANDIDATE_ARTIFACT_FAMILY: ${{ inputs.artifact-family }}
+        RELEASE_CANDIDATE_MATRIX_CUDA_VERSION: ${{ inputs.cuda-version }}
+        RELEASE_CANDIDATE_MATRIX_PYTHON_VERSION: ${{ inputs.python-version }}
+        RELEASE_CANDIDATE_MATRIX_ARCH: ${{ inputs.arch }}
+        RELEASE_CANDIDATE_IMAGE_ROW: ${{ inputs.image }}
+      run: |
+        python3 "${ACTION_PATH}/../report.py" --log "${PACKAGE_ESCROW_REQUEST_LOG}" \
+          --snapshot "${PACKAGE_ESCROW_SNAPSHOT}" --record "${RUNNER_TEMP}/package-escrow/report/report.json"
+        # Unique per job and attempt; the aggregate keeps a re-run row's latest attempt.
+        printf 'artifact=package-escrow-report-%s-%s\n' "${GITHUB_RUN_ATTEMPT}" \
+          "$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" >> "${GITHUB_OUTPUT}"
+    - name: Upload the escrow record for the run summary
+      if: env.PACKAGE_ESCROW_REQUEST_LOG != '' && steps.record.outputs.artifact != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.record.outputs.artifact }}
+        path: ${{ runner.temp }}/package-escrow/report/report.json
+        if-no-files-found: error
+        retention-days: 14

@@ -135,7 +135,9 @@ require_expected_revision() {
 }
 
 root="s3://${RELEASE_CANDIDATE_BUCKET}/${RELEASE_CANDIDATE_TRAIN_PREFIX}/${RELEASE_CANDIDATE_TRAIN_SHA256}"
+repository="${producer_repository#*/}"
 cuda_major="${RELEASE_CANDIDATE_CUDA_VERSION%%.*}"
+conda_platform="$(conda_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
 wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
 workspace="${RUNNER_TEMP}/release-candidate-dependencies"
 channel="${workspace}/conda-channel"
@@ -193,6 +195,10 @@ if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" == "container" \
     exit 1
   fi
 fi
+external_conda_channels="$(bash "${script_directory}/external-conda-channels.sh" "${workspace}/release-train.json")" || {
+  echo "unable to read the release train's external component Conda channels" >&2
+  exit 1
+}
 rapids_cmake_sha="$(jq -r '.build_tool_revisions["rapids-cmake"] // empty' "${workspace}/release-train.json")"
 if [[ ! "${rapids_cmake_sha}" =~ ^[[:xdigit:]]{40}$ ]]; then
   echo "release train must lock rapids-cmake with build_tool_revisions.rapids-cmake; regenerate the train" >&2
@@ -314,6 +320,33 @@ lock_source="${workspace}/locks-receipt.json"
 variant_source="${workspace}/variants-receipt.json"
 candidate_build_inputs="${workspace}/candidate-build-inputs.json"
 
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
+  mapfile -t bootstrap_records < <(jq -cer '.bootstrap_conda[]?' "${lock_source}")
+  bootstrap_packages="$(printf '%s\n' "${bootstrap_records[@]}" | jq -Rsc 'split("\n") | map(select(length > 0) | fromjson | .package) | sort')"
+  if [[ "${bootstrap_packages}" != '["rapids-build-backend","rapids-dependency-file-generator"]' ]]; then
+    echo "release train must contain the complete Conda bootstrap tool bundle" >&2
+    exit 1
+  fi
+  for record in "${bootstrap_records[@]}"; do
+    bootstrap_path="$(jq -r '.path // empty' <<<"${record}")"
+    bootstrap_sha256="$(jq -r '.sha256 // empty' <<<"${record}")"
+    bootstrap_filename="${bootstrap_path##*/}"
+    if [[ "${bootstrap_path}" != bootstrap-channel/noarch/* \
+      || "${bootstrap_filename}" == *".."* \
+      || ! "${bootstrap_filename}" =~ \.(conda|tar\.bz2)$ \
+      || ! "${bootstrap_sha256}" =~ ^[[:xdigit:]]{64}$ ]]; then
+      echo "release train contains an unsafe Conda bootstrap package reference" >&2
+      exit 1
+    fi
+    bootstrap_destination="${channel}/noarch/${bootstrap_filename}"
+    aws s3 cp --no-progress "${root}/inputs/${bootstrap_path}" "${bootstrap_destination}"
+    if [[ "$(sha256sum "${bootstrap_destination}" | awk '{print $1}')" != "${bootstrap_sha256}" ]]; then
+      echo "stored Conda bootstrap package does not match the release train: ${bootstrap_filename}" >&2
+      exit 1
+    fi
+  done
+fi
+
 # Wheel rows, and Maven rows that carry a Python version, get the train's wheel lock as their constraints.
 wheel_constraint="$(bash "${script_directory}/wheel-constraint.sh" \
   "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
@@ -352,6 +385,7 @@ SCHEDULER_STATE="${scheduler_state}" REUSE_BINDINGS="${reuse_bindings}" \
   --family "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" \
   --output "${workspace}/catalog-records.json"
 
+repository="${producer_repository##*/}"
 target_unit="${candidate_unit_id}"
 selected="${workspace}/selected-artifacts.json"
 upstream_inputs="${workspace}/upstream-inputs.json"
@@ -419,11 +453,107 @@ if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
 fi
 
 original_download="$(command -v rapids-download-from-github || true)"
+original_rattler="$(command -v rapids-rattler-channel-string || true)"
+original_rattler_build="$(command -v rattler-build || true)"
 original_cmake="$(command -v cmake || true)"
 if [[ -z "${original_download}" ]]; then
   echo "RAPIDS gha-tools must be installed before candidate dependency setup" >&2
   exit 1
 fi
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" \
+  && -z "${original_rattler}" ]]; then
+  echo "rapids-rattler-channel-string is required for a candidate Conda build" >&2
+  exit 1
+fi
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" \
+  && -z "${original_rattler_build}" ]]; then
+  echo "rattler-build is required for a candidate Conda build" >&2
+  exit 1
+fi
+# A lock metapackage has no payload. Its run constraints are nevertheless part
+# of the build/host solve once this package is injected into a recipe. Keeping
+# it in the job-local candidate channel avoids publishing CI-only lock packages.
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" ]]; then
+  lock_workspace="${workspace}/train-locks"
+  mkdir -p "${lock_workspace}"
+
+  prepare_lock_metapackage() {
+    local section="$1"
+    local record relative_path expected_sha256 lock_path actual_sha256 constraints package_name recipe activation_script package_script
+    record="$(python3 "${script_directory}/select_conda_lock.py" \
+      --locks "${lock_source}" \
+      --repository "${repository}" \
+      --platform "${conda_platform}" \
+      --cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}" \
+      --environment "${section}")"
+    relative_path="$(jq -r '.path' <<<"${record}")"
+    expected_sha256="$(jq -r '.sha256' <<<"${record}")"
+    if [[ "${relative_path}" == /* || "${relative_path}" == *".."* || ! "${expected_sha256}" =~ ^[[:xdigit:]]{64}$ ]]; then
+      echo "release train contains an unsafe ${section} lock reference" >&2
+      exit 1
+    fi
+    lock_path="${lock_workspace}/${section}-constraints.txt"
+    # The enclosing function is called through command substitution. AWS also
+    # writes transfer progress to stdout, so keep it out of the captured
+    # package name for the later one-line GITHUB_ENV assignment.
+    aws s3 cp --no-progress "${root}/inputs/${relative_path}" "${lock_path}" >&2
+    actual_sha256="$(sha256sum "${lock_path}" | awk '{print $1}')"
+    if [[ "${actual_sha256}" != "${expected_sha256}" ]]; then
+      echo "stored ${section} lock does not match the release train" >&2
+      exit 1
+    fi
+    constraints="$(jq -Rsc 'split("\n") | map(select(length > 0))' "${lock_path}")"
+    package_name="rapids-release-lock-${RELEASE_CANDIDATE_TRAIN_SHA256:0:12}-${conda_platform}-cuda${cuda_major}-${section}"
+    recipe="${lock_workspace}/${section}-recipe.yaml"
+    # Rattler-Build activates build and host prefixes in an isolated shell.
+    # Compiler activation creates CMAKE_ARGS there, after the outer candidate
+    # action has finished. Put the frozen RAPIDS CMake definition in each lock
+    # package's late-named activation script so ordinary Conda CMake builds
+    # receive it as well as scikit-build-core and PATH-based invocations.
+    cmake_definitions="-Drapids-cmake-sha=${rapids_cmake_sha} -DFETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE=${rapids_cmake_source}"
+    activation_script="if [[ \" \${CMAKE_ARGS:-} \" != *\" ${cmake_definitions} \"* ]]; then export CMAKE_ARGS=\"\${CMAKE_ARGS:+\${CMAKE_ARGS} }${cmake_definitions}\"; fi"
+    package_script=$'mkdir -p "${PREFIX}/etc/conda/activate.d"\n'
+    package_script+="printf '%s\\n' '${activation_script}' > \"\${PREFIX}/etc/conda/activate.d/zz-rapids-release-cmake.sh\""
+    jq -n \
+      --arg name "${package_name}" \
+      --argjson constraints "${constraints}" \
+      --arg script "${package_script}" \
+      '{schema_version: 1, package: {name: $name, version: "0"}, build: {number: 0, noarch: "generic", script: $script}, requirements: {run_constraints: $constraints}}' \
+      >"${recipe}"
+    # This function is called through command substitution. Keep Rattler's
+    # human build log on stderr so the captured value is exactly the package
+    # name, which can safely be written as one GITHUB_ENV assignment.
+    "${original_rattler_build}" build --recipe "${recipe}" --output-dir "${channel}" --color never >&2
+    printf '%s' "${package_name}"
+  }
+
+    lock_build_package="$(prepare_lock_metapackage build)"
+    lock_host_package="$(prepare_lock_metapackage host)"
+    variant_record="$(jq -cer 'if has("configuration_path") then {path: .configuration_path, sha256: .configuration_sha256} else .input_variants | {path: .configuration_path, sha256: .configuration_sha256} end' "${variant_source}")"
+    variant_path="$(jq -r '.path' <<<"${variant_record}")"
+    variant_sha256="$(jq -r '.sha256' <<<"${variant_record}")"
+    if [[ "${variant_path}" == /* || "${variant_path}" == *".."* || ! "${variant_sha256}" =~ ^[[:xdigit:]]{64}$ ]]; then
+      echo "release train contains an unsafe variant configuration reference" >&2
+      exit 1
+    fi
+    variant_config="${lock_workspace}/train-variants.yaml"
+    aws s3 cp --no-progress "${root}/inputs/${variant_path}" "${variant_config}"
+    if [[ "$(sha256sum "${variant_config}" | awk '{print $1}')" != "${variant_sha256}" ]]; then
+      echo "stored variant configuration does not match the release train" >&2
+      exit 1
+    fi
+  index_candidate_conda_channel
+fi
+
 # Apply the checksum-bound system pin policy to this disposable checkout before
 # product scripts build or resolve dependencies. Legacy receipts are a no-op.
 candidate_checkout="$(git rev-parse --show-toplevel)"
@@ -466,6 +596,98 @@ cp "${script_directory}/pip.sh" "${tools}/candidate-pip"
 chmod +x "${tools}/candidate-pip"
 
 printf 'RELEASE_CANDIDATE_DEPENDENCY_MANIFESTS=%s\n' "${manifests}" >>"${GITHUB_ENV}"
+
+if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
+  && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" ]]; then
+cat >"${tools}/rapids-rattler-channel-string" <<'EOF'
+#!/usr/bin/env bash
+RAPIDS_PREPENDED_CONDA_CHANNELS=("${RAPIDS_RELEASE_CANDIDATE_CONDA_CHANNEL}" "${RAPIDS_PREPENDED_CONDA_CHANNELS[@]:-}")
+source "${RAPIDS_RELEASE_CANDIDATE_ORIGINAL_RATTLER_CHANNEL_STRING}"
+
+# Candidate builds must resolve RAPIDS packages only from exact local outputs
+# and the train-scoped candidate channel. The standard helper adds the public
+# RAPIDS channel, so remove those known defaults and reject any other external
+# source that is not conda-forge.
+candidate_channels=()
+for ((index = 0; index < ${#RATTLER_CHANNELS[@]}; index += 2)); do
+  if [[ "${RATTLER_CHANNELS[${index}]}" != "--channel" || -z "${RATTLER_CHANNELS[$((index + 1))]:-}" ]]; then
+    echo "candidate build received an invalid Conda channel argument" >&2
+    return 1
+  fi
+  channel="${RATTLER_CHANNELS[$((index + 1))]%/}"
+  case "${channel}" in
+    rapidsai|rapidsai-nightly|nvidia|https://conda.anaconda.org/rapidsai|https://conda.anaconda.org/rapidsai-nightly|https://conda.anaconda.org/nvidia)
+      ;;
+    conda-forge|https://conda.anaconda.org/conda-forge|file://*|/*)
+      candidate_channels+=(--channel "${channel}")
+      ;;
+    *)
+      echo "candidate build rejected external Conda channel: ${channel}" >&2
+      return 1
+      ;;
+  esac
+done
+# The train's external components (independently released, pinned exactly by its locks) come from their
+# reviewed channel, after conda-forge so strict priority takes nothing from it that conda-forge has.
+read -r -a external_channels <<<"${RAPIDS_RELEASE_CANDIDATE_EXTERNAL_CONDA_CHANNELS:-}"
+for channel in "${external_channels[@]}"; do
+  case "${channel}" in
+    rapidsai)
+      candidate_channels+=(--channel "${channel}")
+      ;;
+    *)
+      echo "candidate build rejected external component Conda channel: ${channel}" >&2
+      return 1
+      ;;
+  esac
+done
+RATTLER_CHANNELS=("${candidate_channels[@]}")
+export RATTLER_CHANNELS
+EOF
+chmod +x "${tools}/rapids-rattler-channel-string"
+cat >"${tools}/rattler-build" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+arguments=("$@")
+if [[ "${arguments[0]:-}" == "build" ]]; then
+  for index in "${!arguments[@]}"; do
+    if [[ "${arguments[${index}]}" == "--recipe" && -n "${arguments[$((index + 1))]:-}" ]]; then
+      arguments[$((index + 1))]="$(python3 "${RAPIDS_RELEASE_CANDIDATE_RECIPE_PATCHER}" \
+        --recipe "${arguments[$((index + 1))]}" \
+        --build-lock "${RAPIDS_RELEASE_CANDIDATE_BUILD_LOCK_PACKAGE}" \
+        --host-lock "${RAPIDS_RELEASE_CANDIDATE_HOST_LOCK_PACKAGE}" \
+        --rapids-cmake-sha "${RAPIDS_RELEASE_CANDIDATE_RAPIDS_CMAKE_SHA}" \
+        --rapids-cmake-source "${RAPIDS_RELEASE_CANDIDATE_RAPIDS_CMAKE_SOURCE}" \
+        --variant-config "${RAPIDS_RELEASE_CANDIDATE_RATTLER_VARIANT_CONFIG}")"
+      arguments+=(--ignore-recipe-variants --variant-config "${RAPIDS_RELEASE_CANDIDATE_RATTLER_VARIANT_CONFIG}")
+      # Match the frozen planner's build-number variant for recipes that use it.
+      recipe_file="${arguments[$((index + 1))]}"
+      if [[ -d "${recipe_file}" ]]; then
+        recipe_file="${recipe_file}/recipe.yaml"
+      fi
+      if grep -Fq 'GIT_DESCRIBE_NUMBER' "${recipe_file}"; then
+        arguments+=(--variant GIT_DESCRIBE_NUMBER=0)
+      fi
+      break
+    fi
+  done
+fi
+if [[ "${arguments[0]:-}" == "build" ]]; then
+  # Builds run at once in one job (cudf's noarch script runs three) unpacked the same packages into one shared
+  # rattler cache and failed: "failed to remove existing cache directory ... Directory not empty (os error 39)"
+  # (release build 50572071570). Each build unpacks into its own cache, removed when the build ends.
+  package_cache="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rattler-cache.XXXXXX")"
+  trap 'rm -rf "${package_cache}"' EXIT
+  status=0
+  RATTLER_CACHE_DIR="${package_cache}" "${RAPIDS_RELEASE_CANDIDATE_ORIGINAL_RATTLER_BUILD}" "${arguments[@]}" || status=$?
+  exit "${status}"
+fi
+exec "${RAPIDS_RELEASE_CANDIDATE_ORIGINAL_RATTLER_BUILD}" "${arguments[@]}"
+EOF
+chmod +x "${tools}/rattler-build"
+fi
 
 {
   printf 'RELEASE_CANDIDATE_BUCKET=%s\n' "${RELEASE_CANDIDATE_BUCKET}"
@@ -518,6 +740,17 @@ printf 'RELEASE_CANDIDATE_DEPENDENCY_MANIFESTS=%s\n' "${manifests}" >>"${GITHUB_
   fi
   if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" == "true" ]]; then
     printf 'RAPIDS_RELEASE_CANDIDATE_CONDA_CHANNEL=%s\n' "${channel}"
+    if [[ "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "container" \
+    && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "docs" \
+    && "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}" != "maven" ]]; then
+      printf 'RAPIDS_RELEASE_CANDIDATE_ORIGINAL_RATTLER_CHANNEL_STRING=%s\n' "${original_rattler}"
+      printf 'RAPIDS_RELEASE_CANDIDATE_EXTERNAL_CONDA_CHANNELS=%s\n' "${external_conda_channels}"
+      printf 'RAPIDS_RELEASE_CANDIDATE_ORIGINAL_RATTLER_BUILD=%s\n' "${original_rattler_build}"
+      printf 'RAPIDS_RELEASE_CANDIDATE_RECIPE_PATCHER=%s\n' "${IMPLEMENTATION_PATH}/patch_recipe.py"
+      printf 'RAPIDS_RELEASE_CANDIDATE_BUILD_LOCK_PACKAGE=%s\n' "${lock_build_package}"
+      printf 'RAPIDS_RELEASE_CANDIDATE_HOST_LOCK_PACKAGE=%s\n' "${lock_host_package}"
+      printf 'RAPIDS_RELEASE_CANDIDATE_RATTLER_VARIANT_CONFIG=%s\n' "${variant_config}"
+    fi
   fi
   # uv reads neither PIP_CONSTRAINT nor PIP_FIND_LINKS; without these it resolves RAPIDS wheels from its indexes.
   if [[ -n "${wheel_constraint}" ]]; then

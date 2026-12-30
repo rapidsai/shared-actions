@@ -164,3 +164,15 @@ def test_conda_lock_selector_rejects_unsafe_references(path, sha256, message):
 
     with pytest.raises(ValueError, match=message):
         _SELECTOR_MODULE.select_conda_lock({"conda": [lock]}, "cucim", "linux-64", "12.9", "host")
+
+
+def test_setup_uses_exact_conda_cuda_scope_instead_of_cuda_major():
+    setup = (ROOT / "release-candidate-dependencies" / "setup.sh").read_text()
+
+    expected_arguments = (
+        '"${script_directory}/select_conda_lock.py"',
+        '--cuda-version "${RELEASE_CANDIDATE_CUDA_VERSION}"',
+    )
+    missing = [argument for argument in expected_arguments if argument not in setup]
+    if missing or '--cuda "${cuda_major}"' in setup:
+        pytest.fail(f"candidate setup does not select the exact Conda CUDA scope: {missing}")

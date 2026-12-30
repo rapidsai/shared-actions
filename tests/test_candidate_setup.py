@@ -10,6 +10,37 @@ import pytest
 _SETUP = Path(__file__).parents[1] / "release-candidate-dependencies" / "setup.sh"
 
 
+def test_candidate_conda_channels_exclude_public_rapids_and_nvidia_channels():
+    setup = _SETUP.read_text()
+
+    expected_contracts = (
+        "candidate build rejected external Conda channel",
+        "release train must contain the complete Conda bootstrap tool bundle",
+        "bootstrap-channel/noarch/*",
+        "rapidsai|rapidsai-nightly|nvidia|",
+        "conda-forge|https://conda.anaconda.org/conda-forge|file://*|/*",
+    )
+    missing = [contract for contract in expected_contracts if contract not in setup]
+    if missing:
+        pytest.fail(f"candidate channel policy is incomplete: {missing}")
+
+
+def test_candidate_conda_lock_selection_is_repository_scoped():
+    setup = _SETUP.read_text()
+    selector = (Path(__file__).parents[1] / "release-candidate-dependencies" / "select_conda_lock.py").read_text()
+
+    expected_contracts = (
+        'repository="${producer_repository#*/}"',
+        '"${script_directory}/select_conda_lock.py"',
+        'record["scope"].get("repository") == repository',
+        "exactly one Conda lock for ",
+    )
+    combined = setup + selector
+    missing = [contract for contract in expected_contracts if contract not in combined]
+    if missing:
+        pytest.fail(f"repository-scoped Conda lock selection is incomplete: {missing}")
+
+
 def test_candidate_setup_exports_cache_policy_and_train_input_identity():
     setup = _SETUP.read_text()
 

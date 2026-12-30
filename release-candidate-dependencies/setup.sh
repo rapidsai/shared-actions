@@ -24,9 +24,36 @@ require_value() {
 for value in GITHUB_ENV GITHUB_PATH RUNNER_TEMP GITHUB_REPOSITORY RELEASE_CANDIDATE_BUCKET RELEASE_CANDIDATE_TRAIN_PREFIX RELEASE_CANDIDATE_TRAIN_SHA256 RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL RELEASE_CANDIDATE_ARTIFACT_FAMILY; do
   require_value "${value}" "${!value:-}"
 done
-for value in RELEASE_CANDIDATE_ARCH RELEASE_CANDIDATE_CUDA_VERSION; do
-  require_value "${value}" "${!value:-}"
-done
+# Train-inputs-only setup is for a job that publishes from the train but builds and installs nothing, such as
+# docker's multiarch manifest job: it verifies the train and exports the implementation revisions and the source and
+# build input records the catalog upload needs, then stops before staging any package (release run 50096370162 ran
+# that job without setup, and its upload had none of them). It has no matrix row, so every row input is refused.
+train_inputs_only="${RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY:-false}"
+if [[ "${train_inputs_only}" != "true" && "${train_inputs_only}" != "false" ]]; then
+  echo "RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY must be true or false" >&2
+  exit 1
+fi
+if [[ "${train_inputs_only}" == "true" ]]; then
+  for row_input in \
+    arch:RELEASE_CANDIDATE_ARCH cuda-version:RELEASE_CANDIDATE_CUDA_VERSION \
+    python-version:RELEASE_CANDIDATE_PYTHON_VERSION row-entrypoint:RELEASE_CANDIDATE_ROW_ENTRYPOINT \
+    row-identity:RELEASE_CANDIDATE_ROW_IDENTITY row-matrix:RELEASE_CANDIDATE_ROW_MATRIX \
+    image-row:RELEASE_CANDIDATE_IMAGE_ROW; do
+    variable="${row_input#*:}"
+    if [[ -n "${!variable:-}" ]]; then
+      echo "train-inputs-only setup takes no ${row_input%%:*}" >&2
+      exit 1
+    fi
+  done
+  if [[ "${RELEASE_CANDIDATE_PREPARE_CONDA_CHANNEL}" != "false" ]]; then
+    echo "train-inputs-only setup prepares no Conda channel" >&2
+    exit 1
+  fi
+else
+  for value in RELEASE_CANDIDATE_ARCH RELEASE_CANDIDATE_CUDA_VERSION; do
+    require_value "${value}" "${!value:-}"
+  done
+fi
 if [[ ! "${RELEASE_CANDIDATE_TRAIN_SHA256}" =~ ^[[:xdigit:]]{64}$ ]]; then
   echo "RELEASE_CANDIDATE_TRAIN_SHA256 must be a SHA-256 digest" >&2
   exit 1
@@ -136,9 +163,11 @@ require_expected_revision() {
 
 root="s3://${RELEASE_CANDIDATE_BUCKET}/${RELEASE_CANDIDATE_TRAIN_PREFIX}/${RELEASE_CANDIDATE_TRAIN_SHA256}"
 repository="${producer_repository#*/}"
-cuda_major="${RELEASE_CANDIDATE_CUDA_VERSION%%.*}"
-conda_platform="$(conda_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
-wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
+if [[ "${train_inputs_only}" != "true" ]]; then
+  cuda_major="${RELEASE_CANDIDATE_CUDA_VERSION%%.*}"
+  conda_platform="$(conda_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
+  wheel_platform="$(wheel_platform_for_arch "${RELEASE_CANDIDATE_ARCH}")"
+fi
 workspace="${RUNNER_TEMP}/release-candidate-dependencies"
 channel="${workspace}/conda-channel"
 wheelhouse="${workspace}/wheelhouse"
@@ -162,6 +191,39 @@ actual_train_sha256="$(jq -cSj 'del(.train_sha256)' "${workspace}/release-train.
 if [[ "${actual_train_sha256}" != "${RELEASE_CANDIDATE_TRAIN_SHA256}" ]]; then
   echo "stored release train does not match RELEASE_CANDIDATE_TRAIN_SHA256" >&2
   exit 1
+fi
+if [[ "${train_inputs_only}" == "true" ]]; then
+  read_build_implementation_revisions
+  require_expected_revision \
+    "shared-actions" \
+    "$(jq -r '."shared-actions"' <<<"${build_implementation_repositories}")" \
+    "$(jq -r '."shared-actions"' <<<"${build_implementation_revisions}")" \
+    "${RELEASE_CANDIDATE_SHARED_ACTIONS_REPOSITORY:-}" \
+    "${RELEASE_CANDIDATE_SHARED_ACTIONS_REVISION:-}" \
+    "${RELEASE_CANDIDATE_SHARED_WORKFLOWS_REPOSITORY:-${GITHUB_REPOSITORY}}"
+  candidate_source_inputs="${workspace}/candidate-source-inputs.json"
+  candidate_build_inputs="${workspace}/candidate-build-inputs.json"
+  bash "${script_directory}/write-source-inputs.sh" \
+    --train "${workspace}/release-train.json" \
+    --output "${candidate_source_inputs}" \
+    --target-unit "${candidate_unit_id}"
+  python3 "${script_directory}/row_key_inputs.py" build-inputs \
+    --train "${workspace}/release-train.json" \
+    --source-inputs "${candidate_source_inputs}" >"${candidate_build_inputs}"
+  # The job installs no gha-tools; the upload checks this against the train, which is where it comes from.
+  {
+    printf 'RELEASE_CANDIDATE_BUCKET=%s\n' "${RELEASE_CANDIDATE_BUCKET}"
+    printf 'RELEASE_CANDIDATE_TRAIN_PREFIX=%s\n' "${RELEASE_CANDIDATE_TRAIN_PREFIX}"
+    printf 'RELEASE_CANDIDATE_TRAIN_SHA256=%s\n' "${RELEASE_CANDIDATE_TRAIN_SHA256}"
+    printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REVISIONS=%s\n' "${build_implementation_revisions}"
+    printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES=%s\n' "${build_implementation_repositories}"
+    printf 'RELEASE_CANDIDATE_GHA_TOOLS_REVISION=%s\n' "$(jq -r '."gha-tools"' <<<"${build_implementation_revisions}")"
+    printf 'RELEASE_CANDIDATE_BUILD_INPUTS=%s\n' "${candidate_build_inputs}"
+    printf 'RELEASE_CANDIDATE_SOURCE_INPUTS=%s\n' "${candidate_source_inputs}"
+    printf 'RAPIDS_RELEASE_CANDIDATE_TRAIN_FILE=%s\n' "${workspace}/release-train.json"
+    printf 'RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY=true\n'
+  } >>"${GITHUB_ENV}"
+  exit 0
 fi
 dependency_summary="$(jq -cer --arg target "${candidate_unit_id}" '
   (.release_units | map({key: .id, value: .}) | from_entries) as $units
@@ -774,6 +836,54 @@ if [[ "${arguments[0]:-}" == "build" ]]; then
     fi
   done
 fi
+if [[ "${arguments[0]:-}" == "build" && -n "${PACKAGE_ESCROW_SNAPSHOT:-}" ]]; then
+  # rattler-build reads no PIXI_HOME/config.toml, so the escrow's conda mirrors reach it only as --config-file.
+  # Without it, a build resolved straight from conda.anaconda.org and the escrow served nothing. Every remote
+  # channel must be one the escrow mirrors; a local channel (the candidate and lock channels) is read as it is.
+  escrow_config="${PACKAGE_ESCROW_RATTLER_CONFIG:-}"
+  if [[ -z "${escrow_config}" || ! -f "${escrow_config}" ]]; then
+    echo "candidate build has a package escrow but no escrow mirror configuration at '${escrow_config}'" >&2
+    exit 1
+  fi
+  read -r -a escrow_channels <<<"${PACKAGE_ESCROW_CONDA_CHANNELS:-}"
+  for ((index = 1; index < ${#arguments[@]}; index++)); do
+    argument="${arguments[${index}]}"
+    case "${argument}" in
+      --config-file|--config-file=*|--no-config)
+        echo "candidate build with a package escrow refuses ${argument%%=*}: its Conda configuration is the escrow's" >&2
+        exit 1
+        ;;
+      --channel|-c)
+        channel="${arguments[$((index + 1))]:-}"
+        index=$((index + 1))
+        ;;
+      --channel=*)
+        channel="${argument#--channel=}"
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    channel="${channel%/}"
+    case "${channel}" in
+      /*|file://*)
+        continue
+        ;;
+    esac
+    name="${channel#https://conda.anaconda.org/}"
+    escrowed=false
+    for mirrored in ${escrow_channels[@]+"${escrow_channels[@]}"}; do
+      if [[ "${name}" == "${mirrored}" ]]; then
+        escrowed=true
+      fi
+    done
+    if [[ "${escrowed}" != true ]]; then
+      echo "candidate build Conda channel '${channel}' is not in the package escrow (escrowed: ${PACKAGE_ESCROW_CONDA_CHANNELS:-none})" >&2
+      exit 1
+    fi
+  done
+  arguments+=(--config-file "${escrow_config}")
+fi
 if [[ "${arguments[0]:-}" == "build" ]]; then
   # Builds run at once in one job (cudf's noarch script runs three) unpacked the same packages into one shared
   # rattler cache and failed: "failed to remove existing cache directory ... Directory not empty (os error 39)"
@@ -796,6 +906,8 @@ fi
   printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REVISIONS=%s\n' "${build_implementation_revisions}"
   printf 'RELEASE_CANDIDATE_BUILD_IMPLEMENTATION_REPOSITORIES=%s\n' "${build_implementation_repositories}"
   printf 'RELEASE_CANDIDATE_GHA_TOOLS_REVISION=%s\n' "${actual_gha_tools_revision}"
+  # A row's upload must read the train's escrow snapshot; see upload-candidate-s3.sh.
+  printf 'RELEASE_CANDIDATE_TRAIN_INPUTS_ONLY=false\n'
   printf 'RELEASE_CANDIDATE_UPSTREAM_INPUTS=%s\n' "${upstream_inputs}"
   printf 'RELEASE_CANDIDATE_BUILD_INPUTS=%s\n' "${candidate_build_inputs}"
   printf 'RELEASE_CANDIDATE_SOURCE_INPUTS=%s\n' "${candidate_source_inputs}"

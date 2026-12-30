@@ -9,6 +9,7 @@ import pytest
 
 ROOT = Path(__file__).parents[1]
 DOWNLOADER = ROOT / "release-candidate-dependencies" / "download-from-candidate.sh"
+SETUP = ROOT / "release-candidate-dependencies" / "setup.sh"
 TRAIN = "f" * 64
 
 
@@ -55,3 +56,16 @@ def test_downloader_rejects_unsafe_producer_before_any_request(tmp_path, produce
     assert result.returncode != 0
     assert "owner/repository format" in result.stderr
     assert calls == ""
+
+
+def test_setup_captures_the_producer_for_the_generated_downloader_and_never_the_run_repository():
+    text = SETUP.read_text()
+    assert "printf 'producer_repository=%q" in text
+    assert 'repository="${producer_repository#*/}"' in text
+    assert 'repository="${producer_repository##*/}"' in text
+    assert "${RELEASE_CANDIDATE_ARTIFACT_FAMILY}:${producer_repository##*/}" in text
+    # Only the required-variable list, the producer default and three usage labels may name the run repository
+    # (the third is train-inputs-only setup's shared-actions check).
+    uses = [line.strip().split("=")[0].split(" ")[0] for line in text.splitlines() if "GITHUB_REPOSITORY" in line]
+    assert len(uses) == 5
+    assert [line for line in text.splitlines() if line.strip() == '"${GITHUB_REPOSITORY}"'] != []

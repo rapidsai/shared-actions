@@ -25,6 +25,15 @@ verifies the exact frozen `shared-actions` repository and revision, train
 membership, and selected source/run bindings; it skips only the
 `shared-workflows` caller-revision assertion.
 
+Set `train-inputs-only: 'true'` in a job that publishes from the train but
+builds and installs nothing, such as docker's multiarch manifest job. The
+action then verifies the train and the `shared-actions` revision, writes the
+unit's source and build input records, and exports only what the catalog
+upload needs: the implementation revisions and repositories, the gha-tools
+revision and those two records. It stages no packages, and it refuses `arch`,
+`cuda-version`, `python-version`, a Conda channel and every row input, because
+such a job has no matrix row.
+
 A train-generated run executes in another repository (release-tracking) while
 building a producer's commit. Such a run sets `producer-repository` to the
 producer's `owner/name` and `producer-sha` to the full producer commit it
